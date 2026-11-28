@@ -31,7 +31,8 @@ from uuid import UUID
 
 import httpx
 import pytest
-from fastapi import HTTPException, status
+from sqlalchemy.exc import OperationalError, ProgrammingError
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -344,23 +345,49 @@ def test_tombstone_only_on_a_header_selected_a_is_403(
 # --- fail closed on a lookup error ----------------------------------------------
 
 
-def test_membership_read_error_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A database error on the tombstone read must never become an admission:
-    the exception propagates, the request is refused, the route never runs."""
+class _FailingSession:
+    """A session whose database dies on the Nth membership read."""
 
-    async def _boom(keys: tuple[str, ...], workspace_id: UUID) -> bool:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="membership lookup unavailable",
-        )
+    def __init__(self, fail_on: int, error: Exception) -> None:
+        self.fail_on, self.error, self.reads = fail_on, error, 0
 
-    monkeypatch.setattr(authmod, "membership_is_removed", _boom)
-    resp, reached = _dispatch(claim_claims("fictional-outage-109", WS_A))
-    # The lookup's error is refused as a 503 by the middleware: what matters is
-    # that the request is NOT admitted — the route never runs. Fail closed,
-    # never an admission.
-    assert resp.status_code == 503
+    async def __aenter__(self) -> _FailingSession:
+        return self
+
+    async def __aexit__(self, *exc: object) -> bool:
+        return False
+
+    async def execute(self, statement: Any, params: Any = None) -> list[Any]:
+        if "workspace_membership" in str(statement):
+            self.reads += 1
+            if self.reads == self.fail_on:
+                raise self.error
+        return []
+
+
+@pytest.mark.parametrize("fail_on", [1, 2])
+@pytest.mark.parametrize(
+    "error",
+    [
+        OperationalError("SELECT", {}, ConnectionRefusedError("connect")),
+        ProgrammingError("SELECT", {}, Exception("permission denied")),
+        SQLAlchemyTimeoutError("QueuePool limit reached"),
+    ],
+)
+def test_membership_read_error_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, fail_on: int
+) -> None:
+    """A real SQLAlchemy error in the lookup, on the first key's read or only on
+    the second's, driven through dispatch: it propagates (the server answers
+    500, see the integration file) and the route never runs."""
+    session = _FailingSession(fail_on, error)
+    monkeypatch.setattr(workspaces, "async_session_maker", lambda: session)
+    reached: dict[str, Any] = {}
+    claims = {**claim_claims("fictional-outage-109", WS_A), "uc_uid": "fictional-uid-109"}
+    with pytest.raises(type(error)):
+        _, reached = _dispatch(claims)
     assert reached == {}
+    assert session.reads == fail_on
 
 
 SERVICE_CLAIMS: dict[str, Any] = {
