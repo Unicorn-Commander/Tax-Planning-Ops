@@ -549,6 +549,9 @@ async def test_lookups_name_the_user_and_never_lean_on_rls(
         assert await workspaces.is_workspace_member(owner_sub, firm_ws) is True
         assert await workspaces.is_workspace_member(removed, firm_ws) is False
         assert await workspaces.is_workspace_member(stranger, firm_ws) is False
+        assert await workspaces.active_workspace_ids(owner_sub) == [firm_ws]
+        assert await workspaces.active_workspace_ids(removed) == []
+        assert await workspaces.active_workspace_ids(stranger) == []
     finally:
         await engine.dispose()
 
@@ -764,6 +767,25 @@ async def test_an_old_invitation_to_the_other_key_does_not_undo_a_removal(
         )
         == 0
     )
+
+
+async def test_an_invitation_of_unknown_age_does_not_undo_a_removal(
+    make_client: Any, admin_conn: Any
+) -> None:
+    """Without its journal event the invitation's age is unknown: refused."""
+    client = make_client()
+    firm_ws, owner, member, member_key = await _removed_member(client, admin_conn)
+    raw = _invite(client, owner, firm_ws, member_key)
+    await admin_conn.execute(
+        "DELETE FROM audit_journal WHERE workspace_id = $1 "
+        "AND event_type = 'workspace.invitation.created'",
+        str(firm_ws),
+    )
+    refused = client.post(
+        f"/api/v1/workspaces/{firm_ws}/members", headers=member, json={"invitation_token": raw}
+    )
+    assert refused.status_code == 400, refused.text
+    assert await _tombstone(admin_conn, member_key, firm_ws) is True
 
 
 async def test_removal_that_commits_while_an_accept_waits_is_not_undone(admin_conn: Any) -> None:
