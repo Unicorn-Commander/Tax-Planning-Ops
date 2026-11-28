@@ -143,12 +143,17 @@ def make_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., Any]]
     from app.db.session import close_db
     from app.integrations import control_plane
     from app.main import create_app
+    from app.mcp_proxy import DEFAULT_API_URL
 
     opened: list[TestClient] = []
     ops_calls: list[httpx.Request] = []
     real = httpx.AsyncClient
 
-    def route(request: httpx.Request) -> httpx.Response:
+    async def route(request: httpx.Request) -> httpx.Response:
+        if str(request.url).startswith(f"{DEFAULT_API_URL}/"):
+            # The MCP door's loopback call: served by the same app, in-process.
+            loopback = httpx.ASGITransport(app=opened[0].app)
+            return await loopback.handle_async_request(request)
         if str(request.url) == JWKS_URL:
             return httpx.Response(200, json={"keys": [PUBLIC_JWK]})
         assert str(request.url).startswith(f"{OPS_CENTER}/api/v1/entitlements")
@@ -886,3 +891,59 @@ async def test_no_header_and_a_removed_default_still_lists_the_others(
     assert await _tombstone(admin_conn, member_key, ws_a) is True
     roster = client.get(f"/api/v1/workspaces/{ws_a}/members", headers=owner_a).json()
     assert [row["role"] for row in roster] == ["owner"]
+
+
+async def test_mcp_tool_call_into_a_removed_workspace_is_refused_by_the_loopback(
+    make_client: Any, admin_conn: Any
+) -> None:
+    """The MCP door entered on B (allowed) with the tool argument workspace_id=A
+    (removed): the door's loopback REST call re-authenticates, and IT is
+    refused. The same call aimed at B goes through, so the loopback ran."""
+    import json
+
+    client = make_client()
+    ws_a, _, _, member_key = await _removed_member(client, admin_conn)
+    ws_b, owner_b = uuid4(), f"fictional-owner-{uuid4()}"
+    await _seed_firm(admin_conn, owner_b, ws_b)
+    added = client.post(
+        f"/api/v1/workspaces/{ws_b}/members",
+        headers=_auth(_sign(owner_b, workspace_id=str(ws_b))),
+        json={"uc_uid": member_key},
+    )
+    assert added.status_code == 201
+    headers = {
+        **_auth(_sign(member_key, workspace_id=str(ws_a))),
+        "X-Workspace-Id": str(ws_b),
+    }
+
+    def call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        response = client.post(
+            "/api/v1/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            },
+        )
+        assert response.status_code == 200, response.text
+        result: dict[str, Any] = response.json()["result"]
+        return result
+
+    for name, body in (
+        ("read_journal", {}),
+        ("create_client", {"body": {"display_name": "Fictional MCP Client"}}),
+    ):
+        for selector in ("workspace_id", "X-Workspace-Id"):
+            refused = call(name, {**body, selector: str(ws_a)})
+            assert refused["isError"] is True
+            error = json.loads(refused["content"][0]["text"])
+            assert error["status"] == 403
+            assert error["body"]["detail"].startswith(INACTIVE)
+        assert call(name, {**body, "workspace_id": str(ws_b)})["isError"] is False
+    rows = await admin_conn.fetch(
+        "SELECT workspace_id FROM client WHERE workspace_id = ANY($1::uuid[])",
+        [str(ws_a), str(ws_b)],
+    )
+    assert [str(r["workspace_id"]) for r in rows] == [str(ws_b)]
