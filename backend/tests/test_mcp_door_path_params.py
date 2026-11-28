@@ -22,6 +22,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
+from app.core import auth as authmod
 from app.core.config import get_settings
 from app.main import create_app
 
@@ -85,6 +86,11 @@ def _app(
         seen.append(req)
         return {"ok": True, "url": req["url"]}
 
+    async def not_removed(*args: object) -> bool:
+        """No database here: the caller has no removal on record (TPO-REMOVE-1)."""
+        return False
+
+    monkeypatch.setattr(authmod, "membership_is_removed", not_removed)
     monkeypatch.setattr(mcp_proxy, "DEFAULT_API_URL", BASE_URL)
     monkeypatch.setattr(mcp_proxy, "execute_request", fake_execute)
     monkeypatch.setattr(mcp_door, "DEFAULT_API_URL", BASE_URL)

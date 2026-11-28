@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from jose import jwt
 from pydantic import ValidationError
 
+from app.core import auth as authmod
 from app.core.config import Settings, get_settings
 from app.integrations.keycloak import KeycloakVerifier, accepted_token_audiences
 from app.main import create_app
@@ -113,6 +114,12 @@ def _app(monkeypatch: pytest.MonkeyPatch, **env: str) -> TestClient:
     monkeypatch.setenv("CORS_ORIGINS", '["http://localhost:3000"]')
     for key, value in env.items():
         monkeypatch.setenv(key, value)
+
+    async def not_removed(*args: object) -> bool:
+        """No database here: the caller has no removal on record (TPO-REMOVE-1)."""
+        return False
+
+    monkeypatch.setattr(authmod, "membership_is_removed", not_removed)
     get_settings.cache_clear()
     return TestClient(create_app())
 
