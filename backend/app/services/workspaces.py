@@ -134,6 +134,24 @@ async def membership_is_removed(keys: Sequence[str], workspace_id: uuid.UUID) ->
     return workspace_id in await removed_workspace_ids(keys, (workspace_id,))
 
 
+async def active_workspace_ids(uc_uid: str) -> list[uuid.UUID]:
+    """The workspaces this user has an active row in, oldest first: the same
+    rows ``is_workspace_member`` admits on, in its own uc_uid-scoped session."""
+    if not uc_uid:
+        return []
+    async with async_session_maker() as session:
+        await _set_uc_uid(session, uc_uid)
+        rows = await session.scalars(
+            select(WorkspaceMembership.workspace_id)
+            .where(
+                WorkspaceMembership.user_uc_uid == uc_uid,
+                WorkspaceMembership.deleted_at.is_(None),
+            )
+            .order_by(WorkspaceMembership.created_at.asc(), WorkspaceMembership.id.asc())
+        )
+        return list(rows.all())
+
+
 async def workspace_org(workspace_id: uuid.UUID) -> uuid.UUID | None:
     """The Ops-Center org a workspace is bound to (None: no row, or not bound).
 

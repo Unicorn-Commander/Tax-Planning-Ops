@@ -837,3 +837,52 @@ async def test_readers_of_the_claims_skip_a_removed_workspace(
             "/api/v1/auth/pats", headers=from_b, json={"name": "f", "workspace_scope": scope}
         )
         assert minted.status_code == 201, minted.text
+
+
+async def test_no_header_and_a_removed_default_still_lists_the_others(
+    make_client: Any, admin_conn: Any
+) -> None:
+    """The token's primary claim is A, where the owner removed them; B is theirs
+    by membership alone. With no header /me and /workspaces answer with B and
+    without A; nothing else moves to B on its own, and naming A is refused."""
+    client = make_client()
+    ws_a, owner_a, member, member_key = await _removed_member(client, admin_conn)
+    for url in ("/api/v1/me", "/api/v1/workspaces"):  # nowhere else to be, yet
+        refused = client.get(url, headers=member)
+        assert refused.status_code == 403
+        assert refused.json()["detail"].startswith(INACTIVE)
+
+    ws_b, owner_b = uuid4(), f"fictional-owner-{uuid4()}"
+    await _seed_firm(admin_conn, owner_b, ws_b)
+    added = client.post(
+        f"/api/v1/workspaces/{ws_b}/members",
+        headers=_auth(_sign(owner_b, workspace_id=str(ws_b))),
+        json={"uc_uid": member_key},
+    )
+    assert added.status_code == 201
+    me = client.get("/api/v1/me", headers=member)
+    assert me.status_code == 200, me.text
+    assert me.json()["workspace_id"] == str(ws_b)
+    assert me.json()["authorized_workspace_ids"] == [str(ws_b)]
+    assert [(w["workspaceId"], w["isDefault"]) for w in me.json()["workspaces"]] == [
+        (str(ws_b), True)
+    ]
+    listed = client.get("/api/v1/workspaces", headers=member)
+    assert listed.status_code == 200, listed.text
+    assert [w["workspaceId"] for w in listed.json()] == [str(ws_b)]
+
+    named = {**member, "X-Workspace-Id": str(ws_a)}
+    for method, url, headers, body in (
+        ("GET", "/api/v1/me", named, None),
+        ("GET", "/api/v1/workspaces", named, None),
+        ("GET", "/api/v1/clients", member, None),
+        ("POST", "/api/v1/clients", member, {"display_name": "Fictional"}),
+        ("POST", "/api/v1/workspaces", member, {"name": "Fictional"}),
+    ):
+        refused = client.request(method, url, headers=headers, json=body)
+        assert refused.status_code == 403, (method, url, refused.text)
+        assert refused.json()["detail"].startswith(INACTIVE)
+    # Still removed from A: the reads wrote nothing there.
+    assert await _tombstone(admin_conn, member_key, ws_a) is True
+    roster = client.get(f"/api/v1/workspaces/{ws_a}/members", headers=owner_a).json()
+    assert [row["role"] for row in roster] == ["owner"]

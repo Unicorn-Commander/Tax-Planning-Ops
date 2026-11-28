@@ -25,8 +25,10 @@ from app.security.pat import (
     touch_last_used,
 )
 from app.services.workspaces import (
+    active_workspace_ids,
     is_workspace_member,
     membership_is_removed,
+    removed_workspace_ids,
     subject_keys,
     workspace_org,
 )
@@ -57,6 +59,11 @@ NOT_ENTITLED_DETAIL = "Tax-Planning-Ops is not included in your plan"
 # only that route's own dependencies let a marked context through, and only for
 # the invitation body.
 _INVITATION_ACCEPT_PATH = re.compile(r"/api/v1/workspaces/[0-9a-fA-F-]{36}/members")
+
+# The reads that tell a person which workspaces they have, and how many of them
+# the door is asked about when the default one is closed to them.
+_OWN_WORKSPACES_PATHS = frozenset({"/api/v1/me", "/api/v1/workspaces"})
+_MAX_OTHER_WORKSPACES_ASKED = 5
 
 # 403 body for a verified token with NO end-user identity (a service/M2M
 # principal) that tried to enter the self-serve path (TPO-MACH-1). Same
@@ -237,6 +244,34 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
         )
         return UUID(answered) if answered else None
 
+    async def _other_workspace(
+        self, claims: dict[str, Any], uc_uid: str, bearer: str
+    ) -> UUID:
+        """The workspace a person removed from their default one enters instead,
+        for the two reads that tell them where they still belong: a claimed
+        workspace first, else one of their memberships, never one they were
+        removed from, and the first the door allows. 403 when there is none.
+
+        This only CHOOSES: the caller feeds the answer through the same path a
+        header selection takes, and that path admits or refuses it."""
+        _, claimed = _claim_workspace_ids(claims)
+        members = await active_workspace_ids(uc_uid)
+        candidates = list(dict.fromkeys([*sorted(claimed, key=str), *members]))
+        removed = await removed_workspace_ids(subject_keys(claims), candidates)
+        kept = [ws for ws in candidates if ws not in removed]
+        if not kept:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail=MEMBERSHIP_INACTIVE_DETAIL
+            )
+        if not self.settings.ENTITLEMENT_CHECK_ENABLED:
+            return kept[0]
+        for workspace_id in kept[:_MAX_OTHER_WORKSPACES_ASKED]:
+            if await self._entitled_org(claims, workspace_id, bearer) is not None:
+                return workspace_id
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=NOT_ENTITLED_DETAIL
+        )
+
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         # Stamp which door this request came through (GUI / Console / MCP / API)
         # so audit events carry it as provenance and door-usage stats can count it.
@@ -352,6 +387,21 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
             # (ENTITLEMENT_CHECK_ENABLED=false) = allowed, today's behaviour.
             org_id: UUID | None = None
             target = _target_workspace(claims, header_ws)
+            uc_uid = str(claims.get("uc_uid") or claims.get("sub") or "")
+            # TPO-REMOVE-1: with no workspace named by the request, a default
+            # the person was removed from is skipped, not fatal, on the reads
+            # that list their workspaces (a browser could not learn the others
+            # otherwise). Every other route keeps the refusal below: a request
+            # must never land in a workspace nobody chose.
+            if (
+                not header_ws
+                and target is not None
+                and pat_scope is None
+                and _lists_own_workspaces(request)
+                and await membership_is_removed(subject_keys(claims), target)
+            ):
+                target = await self._other_workspace(claims, uc_uid, user_bearer)
+                header_ws = str(target)
             if self.settings.ENTITLEMENT_CHECK_ENABLED:
                 org_id = await self._entitled_org(claims, target, user_bearer)
                 if org_id is None:
@@ -363,7 +413,6 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
             # see X?" (e.g. the Accounting-Ops link check) can present it
             # instead of TPO's own service token (confused-deputy guard).
             request.state.user_bearer = user_bearer or None
-            uc_uid = str(claims.get("uc_uid") or claims.get("sub") or "")
             try:
                 workspace_id, authorized = resolve_workspace_id(claims, header_ws)
             except HTTPException as exc:
@@ -477,6 +526,10 @@ def _may_be_invitation_accept(request: Request) -> bool:
         request.method == "POST"
         and _INVITATION_ACCEPT_PATH.fullmatch(request.scope["path"]) is not None
     )
+
+
+def _lists_own_workspaces(request: Request) -> bool:
+    return request.method == "GET" and request.scope["path"] in _OWN_WORKSPACES_PATHS
 
 
 def get_user_bearer(request: Request) -> str | None:

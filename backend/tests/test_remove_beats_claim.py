@@ -136,7 +136,9 @@ def claim_claims(sub: str, workspace: UUID) -> dict[str, Any]:
     }
 
 
-def _request(token: str, headers: dict[str, str] | None = None) -> Request:
+def _request(
+    token: str, headers: dict[str, str] | None = None, path: str = "/api/v1/clients"
+) -> Request:
     raw = [(b"authorization", f"Bearer {token}".encode())]
     for name, value in (headers or {}).items():
         raw.append((name.lower().encode(), value.encode()))
@@ -144,8 +146,8 @@ def _request(token: str, headers: dict[str, str] | None = None) -> Request:
         {
             "type": "http",
             "method": "GET",
-            "path": "/api/v1/clients",
-            "raw_path": b"/api/v1/clients",
+            "path": path,
+            "raw_path": path.encode(),
             "query_string": b"",
             "headers": raw,
             "server": ("localhost", 8000),
@@ -161,6 +163,7 @@ def _dispatch(
     *,
     token: str = "fictional.keycloak.jwt",  # noqa: S107
     headers: dict[str, str] | None = None,
+    path: str = "/api/v1/clients",
 ) -> tuple[Response, dict[str, Any]]:
     mw = authmod.JWTAuthMiddleware(
         app=lambda *a, **k: None,
@@ -177,7 +180,7 @@ def _dispatch(
         reached["ctx"] = req.state.auth_context
         return Response(status_code=200)
 
-    return asyncio.run(mw.dispatch(_request(token, headers), call_next)), reached
+    return asyncio.run(mw.dispatch(_request(token, headers, path), call_next)), reached
 
 
 # --- the hole: tombstone beats the claim --------------------------------------
@@ -502,6 +505,108 @@ def test_removed_means_a_tombstone_and_no_active_row_under_any_key(
 
     monkeypatch.setattr(workspaces, "membership_states", states)
     assert asyncio.run(workspaces.membership_is_removed(("u", "s"), WS_A)) is removed
+
+
+# --- no header, removed from the default: the workspace list still answers -------
+
+
+def _others(
+    monkeypatch: pytest.MonkeyPatch, *, removed: set[UUID], member_of: list[UUID]
+) -> None:
+    """A person removed from ``removed``, with active rows in ``member_of``."""
+
+    async def _removed_ids(keys: tuple[str, ...], workspace_ids: Any) -> set[UUID]:
+        return set(workspace_ids) & removed if keys else set()
+
+    async def _is_removed(keys: tuple[str, ...], workspace_id: UUID) -> bool:
+        return workspace_id in await _removed_ids(keys, {workspace_id})
+
+    async def _active(uc_uid: str) -> list[UUID]:
+        return member_of
+
+    async def _member(uc_uid: str, workspace_id: UUID) -> bool:
+        return workspace_id in member_of
+
+    monkeypatch.setattr(authmod, "removed_workspace_ids", _removed_ids)
+    monkeypatch.setattr(authmod, "membership_is_removed", _is_removed)
+    monkeypatch.setattr(authmod, "active_workspace_ids", _active)
+    monkeypatch.setattr(authmod, "is_workspace_member", _member)
+
+
+WS_C = UUID("00000000-0000-4000-8000-0000000000ac")
+
+
+@pytest.mark.parametrize("path", ["/api/v1/me", "/api/v1/workspaces"])
+def test_a_removed_default_is_skipped_on_the_workspace_list_only(
+    monkeypatch: pytest.MonkeyPatch, path: str, ops_center: list[httpx.Request]
+) -> None:
+    _others(monkeypatch, removed={WS_A}, member_of=[WS_B])
+    claims = claim_claims("fictional-skip-112", WS_A)
+    resp, reached = _dispatch(claims, path=path)
+    assert resp.status_code == 200
+    assert reached["ctx"].workspace_id == WS_B
+    assert reached["ctx"].membership_removed is False
+    # The door was asked about B's org and about no other.
+    assert str(reached["ctx"].org_id) == ORG_B
+    assert {r.url.params["org_id"] for r in ops_center} == {ORG_B}
+    # The workspace is named, or the route is another one: refused, not moved.
+    for headers, other in (
+        ({"X-Workspace-Id": str(WS_A)}, path),
+        (None, "/api/v1/clients"),
+        (None, f"{path}/"),
+        (None, f"{path}/{WS_A}/members"),
+    ):
+        refused, reached = _dispatch(claims, headers=headers, path=other)
+        assert refused.status_code == 403, (headers, other)
+        assert reached == {}
+        assert json.loads(refused.body.decode())["detail"] == INACTIVE
+
+
+def test_removed_from_every_workspace_is_refused_on_the_list_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _others(monkeypatch, removed={WS_A, WS_B}, member_of=[])
+    claims = {**claim_claims("fictional-skip-113", WS_A), "workspaces": [str(WS_A), str(WS_B)]}
+    resp, reached = _dispatch(claims, path="/api/v1/me")
+    assert resp.status_code == 403
+    assert reached == {}
+    assert json.loads(resp.body.decode())["detail"] == INACTIVE
+
+
+def test_the_skip_lands_only_where_the_door_allows(
+    monkeypatch: pytest.MonkeyPatch, ops_center: list[httpx.Request]
+) -> None:
+    """Claimed B comes first but Ops-Center refuses its org; C (a membership) is
+    entitled. With every candidate refused the answer is the plan refusal, and
+    the number of candidates asked about is bounded."""
+    org_c = "33333333-4444-4555-8666-777777777777"
+    allowed = {org_c}
+
+    async def _workspace_org(workspace_id: UUID) -> UUID:
+        return UUID({WS_A: ORG_A, WS_B: ORG_B, WS_C: org_c}.get(workspace_id, str(workspace_id)))
+
+    async def _answer(*, org_id: str | None, **kwargs: Any) -> str | None:
+        asked.append(str(org_id))
+        return org_id if org_id in allowed else None
+
+    asked: list[str] = []
+    monkeypatch.setattr(authmod, "workspace_org", _workspace_org)
+    monkeypatch.setattr(authmod, "tax_ops_org", _answer)
+    _others(monkeypatch, removed={WS_A}, member_of=[WS_C])
+    claims = {**claim_claims("fictional-skip-114", WS_A), "workspaces": [str(WS_A), str(WS_B)]}
+    resp, reached = _dispatch(claims, path="/api/v1/me")
+    assert resp.status_code == 200
+    assert reached["ctx"].workspace_id == WS_C
+    assert ORG_A not in asked
+
+    allowed.clear()
+    asked.clear()
+    _others(monkeypatch, removed={WS_A}, member_of=[UUID(int=n) for n in range(1, 40)])
+    resp, reached = _dispatch(claims, path="/api/v1/me")
+    assert resp.status_code == 403
+    assert reached == {}
+    assert json.loads(resp.body.decode())["detail"] == REFUSED
+    assert len(asked) == 5
 
 
 # --- no per-request cache: a removal is seen on the very next request ----------
