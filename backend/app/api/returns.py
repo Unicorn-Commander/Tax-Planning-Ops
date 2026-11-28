@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -22,6 +22,8 @@ from app.schemas.extraction import (
     ExtractedReturnRead,
 )
 from app.services.extraction import (
+    UploadTooLargeError,
+    _content_length_exceeds,
     confirm_return,
     correct_field,
     create_tax_year,
@@ -47,6 +49,7 @@ async def post_client_tax_year(
     status_code=201,
 )
 async def post_form1040_document(
+    request: Request,
     client_tax_year_id: UUID,
     file: UploadFile = File(...),
     ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
@@ -58,7 +61,13 @@ async def post_form1040_document(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             detail="PDF required",
         )
-    if file.size is not None and file.size > settings.MAX_UPLOAD_BYTES:
+    # Reject an oversize body BEFORE the multipart part is spooled/read
+    # (TPO-UP-1): Content-Length is the only size known before the body
+    # arrives, and a part spooled past the cap cannot be un-spooled. The
+    # 413 is raised directly (not via UploadTooLargeError) because the
+    # handler runs inside the middleware's call_next task, where a
+    # non-HTTPException would be re-raised and surface as a 500.
+    if _content_length_exceeds(request, settings.MAX_UPLOAD_BYTES):
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail=f"file exceeds {settings.MAX_UPLOAD_BYTES} bytes",
@@ -72,6 +81,10 @@ async def post_form1040_document(
             upload=file,
             settings=settings,
         )
+    except UploadTooLargeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=str(exc)
+        ) from exc
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)

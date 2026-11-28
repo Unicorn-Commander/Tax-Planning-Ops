@@ -9,7 +9,30 @@ import { useClientOverview } from "@/components/client-overview";
 import { Card, CardHeader, Badge, Button, MoneyInput, Disclaimer } from "@/components/ui";
 
 interface FieldRow { id: string; field_key: string; value_cents: number | null; corrected_value_cents: number | null; confidence: number | null; status: string }
-interface Extracted { id: string; extraction_status: string; fields: FieldRow[] }
+interface Extracted {
+  id: string;
+  extraction_status: string;
+  extraction_raw?: Record<string, unknown> | null;
+  fields: FieldRow[];
+}
+
+function ExtractionIssue({ status, raw: extractedRaw }: { status: string; raw?: Record<string, unknown> | null }) {
+  const raw = (typeof extractedRaw === "object" && extractedRaw) || null;
+  const reason = raw && typeof raw.reason === "string" ? raw.reason : "extraction did not complete";
+  const pageErrors = Array.isArray(raw?.page_errors) ? (raw?.page_errors as number[]) : [];
+  return (
+    <div className="border-b border-line-2 bg-negative/5 px-5 py-3">
+      <p className="text-[13px] font-medium text-negative">
+        {status === "partial" ? "Extraction incomplete — some pages could not be read." : "Extraction failed — no figures could be read from this return."}
+      </p>
+      <p className="mt-1 text-[12px] text-muted">{reason}</p>
+      {pageErrors.length > 0 ? (
+        <p className="mt-1 text-[12px] text-muted">Pages that failed: {pageErrors.join(", ")}.</p>
+      ) : null}
+      <p className="mt-1 text-[12px] text-muted">Hand-key the lines below, then confirm the baseline.</p>
+    </div>
+  );
+}
 
 const LABEL: Record<string, string> = {
   "f1040.line1z_wages": "Wages (1z)", "f1040.line2b_taxable_interest": "Taxable interest (2b)",
@@ -108,6 +131,9 @@ export default function ReturnTab() {
             subtitle="Confidence-scored fields — correct any line, then confirm the baseline."
             action={<Button icon={<CheckCircle2 className="h-4 w-4" />} loading={confirmReturn.pending} onClick={() => void confirmReturn.run()}>Confirm baseline</Button>}
           />
+          {(extracted.extraction_status === "failed" || extracted.extraction_status === "partial") ? (
+            <ExtractionIssue status={extracted.extraction_status} raw={extracted.extraction_raw ?? null} />
+          ) : null}
           <div className="divide-y divide-line-2">
             {extracted.fields.map((f) => (
               <div key={f.id} className="grid grid-cols-[1fr_160px] items-center gap-4 px-5 py-2.5">
