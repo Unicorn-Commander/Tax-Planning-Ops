@@ -83,10 +83,14 @@ def pat_dispatch(monkeypatch: pytest.MonkeyPatch):
         async def _member(uc_uid: str, workspace_id: UUID) -> bool:
             return uc_uid == OWNER and workspace_id in member_of
 
+        async def _removed(uc_uid: str, workspace_id: UUID) -> bool:
+            return False
+
         monkeypatch.setattr(authmod, "find_active_pat_by_token", _find)
         monkeypatch.setattr(authmod, "_touch_pat_last_used", _touch)
         monkeypatch.setattr(authmod, "async_session_maker", lambda: _Session())
         monkeypatch.setattr(authmod, "is_workspace_member", _member)
+        monkeypatch.setattr(authmod, "membership_is_removed", _removed)
 
     return install
 

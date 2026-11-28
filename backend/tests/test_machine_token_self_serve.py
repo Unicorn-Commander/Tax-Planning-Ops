@@ -80,6 +80,17 @@ def bound_orgs(monkeypatch: pytest.MonkeyPatch) -> dict[UUID, UUID]:
 
 
 @pytest.fixture(autouse=True)
+def not_removed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No database here: the claim-path tombstone lookup (TPO-REMOVE-1)
+    answers 'not removed' for every principal these tests build."""
+
+    async def _removed(uc_uid: str, workspace_id: UUID) -> bool:
+        return False
+
+    monkeypatch.setattr(authmod, "membership_is_removed", _removed)
+
+
+@pytest.fixture(autouse=True)
 def ops_center(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
     """A fake Ops-Center that always entitles the caller (the machine token
     must be refused by the identity gate, not by the door). Returns the list

@@ -112,7 +112,11 @@ def bound_orgs(monkeypatch: pytest.MonkeyPatch) -> dict[UUID, UUID]:
     async def _workspace_org(workspace_id: UUID) -> UUID | None:
         return bound.get(workspace_id)
 
+    async def _removed(uc_uid: str, workspace_id: UUID) -> bool:
+        return False
+
     monkeypatch.setattr(authmod, "workspace_org", _workspace_org, raising=False)
+    monkeypatch.setattr(authmod, "membership_is_removed", _removed)
     return bound
 
 
