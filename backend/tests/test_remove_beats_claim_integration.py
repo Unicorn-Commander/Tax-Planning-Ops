@@ -533,3 +533,132 @@ async def test_lookups_name_the_user_and_never_lean_on_rls(
         assert await workspaces.is_workspace_member(stranger, firm_ws) is False
     finally:
         await engine.dispose()
+
+
+async def _removed_member(
+    client: Any, admin_conn: Any, *, sub: str | None = None, uc_uid: str | None = None
+) -> tuple[UUID, dict[str, str], dict[str, str], str]:
+    """A firm whose owner added a member and removed them again, through the
+    API. Returns (workspace, owner headers, removed member headers, member key)."""
+    owner_sub = f"fictional-owner-{uuid4()}"
+    member = uc_uid or f"fictional-member-{uuid4()}"
+    firm_ws = uuid4()
+    await _seed_firm(admin_conn, owner_sub, firm_ws)
+    owner = _auth(_sign(owner_sub, workspace_id=str(firm_ws)))
+    token = _auth(_sign(sub or member, uc_uid=member, workspace_id=str(firm_ws)))
+    members = f"/api/v1/workspaces/{firm_ws}/members"
+    assert client.post(members, headers=owner, json={"uc_uid": member}).status_code == 201
+    assert client.delete(f"{members}/{member}", headers=owner).status_code == 200
+    return firm_ws, owner, token, member
+
+
+def _invite(client: Any, owner: dict[str, str], firm_ws: UUID, invitee: str) -> str:
+    created = client.post(
+        f"/api/v1/workspaces/{firm_ws}/invitations", headers=owner, json={"uc_uid": invitee}
+    )
+    assert created.status_code == 201, created.text
+    return str(created.json()["invitation_token"])
+
+
+async def test_removed_member_comes_back_by_a_new_invitation(
+    make_client: Any, admin_conn: Any
+) -> None:
+    client = make_client()
+    firm_ws, owner, member, member_key = await _removed_member(client, admin_conn)
+    raw = _invite(client, owner, firm_ws, member_key)
+    # The invitation alone changes nothing; accepting it does.
+    assert client.get("/api/v1/clients", headers=member).status_code == 403
+    accepted = client.post(
+        f"/api/v1/workspaces/{firm_ws}/members", headers=member, json={"invitation_token": raw}
+    )
+    assert accepted.status_code == 201, accepted.text
+    assert accepted.json() == {"uc_uid": member_key, "role": "member"}
+    assert client.get("/api/v1/clients", headers=member).status_code == 200
+
+
+async def test_removed_member_gets_nothing_else_out_of_the_accept_route(
+    make_client: Any, admin_conn: Any
+) -> None:
+    """The exempt route accepts an invitation that is theirs, and that is all:
+    no add-by-uc_uid, no foreign or unknown token, no row written."""
+    client = make_client()
+    firm_ws, owner, member, member_key = await _removed_member(client, admin_conn)
+    members = f"/api/v1/workspaces/{firm_ws}/members"
+    for target in (member_key, "fictional-accomplice"):
+        refused = client.post(members, headers=member, json={"uc_uid": target})
+        assert refused.status_code == 403
+        assert refused.json()["detail"].startswith(INACTIVE)
+    unknown = client.post(members, headers=member, json={"invitation_token": "x" * 43})
+    assert unknown.status_code == 400
+    someone_elses = _invite(client, owner, firm_ws, f"fictional-other-{uuid4()}")
+    foreign = client.post(members, headers=member, json={"invitation_token": someone_elses})
+    assert foreign.status_code == 400
+    assert await _tombstone(admin_conn, member_key, firm_ws) is True
+    assert client.get("/api/v1/clients", headers=member).status_code == 403
+    roster = client.get(members, headers=owner).json()
+    assert [row["role"] for row in roster] == ["owner"]
+
+
+async def test_removed_member_is_refused_on_every_other_route(
+    make_client: Any, admin_conn: Any
+) -> None:
+    """Every route the app serves, by its own route table."""
+    import re
+
+    from app.core.auth import JWTAuthMiddleware
+
+    client = make_client()
+    firm_ws, _, member, _ = await _removed_member(client, admin_conn)
+    exempt = ("POST", "/api/v1/workspaces/{workspace_id}/members")
+    asked = 0
+    schema = client.app.openapi()["paths"]
+    for path, operations in schema.items():
+        if path.startswith(JWTAuthMiddleware.SKIP_PREFIXES):
+            continue
+        url = re.sub(r"\{[^}]+\}", str(firm_ws), path)
+        for method in (m.upper() for m in operations):
+            if (method, path) == exempt:
+                continue
+            response = client.request(method, url, headers=member)
+            assert response.status_code == 403, (method, path, response.status_code)
+            if method != "HEAD":
+                assert response.json()["detail"].startswith(INACTIVE), (method, path)
+            asked += 1
+    assert asked > 60
+    # Near misses of the exempt path.
+    base = f"/api/v1/workspaces/{firm_ws}/members"
+    for method, url in (
+        ("POST", f"{base}/"),
+        ("POST", f"{base}/{firm_ws}"),
+        ("POST", f"{base}%2F..%2Finvitations"),
+        ("POST", f"{base}%0A"),
+        ("PUT", base),
+        ("POST", f"/api/v1/workspaces/x/{firm_ws}/members"),
+    ):
+        response = client.request(method, url, headers=member, json={"invitation_token": "x" * 43})
+        assert response.status_code == 403, (method, url)
+        assert response.json()["detail"].startswith(INACTIVE)
+
+
+async def test_a_marked_context_is_refused_behind_the_path_check(
+    make_client: Any, admin_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second layer: were the path check to let another route through, the
+    dependencies every route uses still refuse a removed member."""
+    from app.core import auth as authmod
+
+    client = make_client()
+    firm_ws, _, member, _ = await _removed_member(client, admin_conn)
+    monkeypatch.setattr(authmod, "_may_be_invitation_accept", lambda request: True)
+    for method, url, body in (
+        ("GET", "/api/v1/clients", None),  # require_scopes
+        ("POST", "/api/v1/clients", {"display_name": "Fictional"}),
+        ("GET", "/api/v1/me", None),
+        ("POST", "/api/v1/workspaces", {"name": "Fictional"}),
+        ("POST", f"/api/v1/workspaces/{firm_ws}/invitations", {"uc_uid": "fictional"}),
+        ("GET", "/api/v1/auth/pats", None),  # get_auth_context alone
+        ("POST", "/api/v1/auth/pats", {"name": "fictional"}),
+    ):
+        response = client.request(method, url, headers=member, json=body)
+        assert response.status_code == 403, (method, url, response.text)
+        assert response.json()["detail"].startswith(INACTIVE)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from collections.abc import Callable, Iterable
 from typing import Any
 from uuid import UUID, uuid5
@@ -17,7 +18,7 @@ from app.db.session import async_session_maker
 from app.integrations.control_plane import tax_ops_org
 from app.integrations.keycloak import KeycloakVerifier
 from app.oauth_discovery import bearer_token_present, is_mcp_path, mcp_www_authenticate
-from app.schemas.auth import AuthContext
+from app.schemas.auth import MEMBERSHIP_INACTIVE_DETAIL, AuthContext
 from app.security.pat import (
     find_active_pat_by_token,
     looks_like_pat,
@@ -50,16 +51,12 @@ _SELF_SERVE_SCOPES = frozenset({"taxplan:advisor"})
 # 403 body for a caller whose Ops-Center org lacks tax_ops_access.
 NOT_ENTITLED_DETAIL = "Tax-Planning-Ops is not included in your plan"
 
-# 403 body for a caller whose app-side membership was removed (TPO-REMOVE-1):
-# the soft-delete tombstone (workspace_membership.deleted_at) beats the token's
-# workspace claim. Deliberately NOT the "not included in your plan" body: the
-# caller IS entitled — they were removed from the workspace in the app, and the
-# body says so. No onboarding link: re-joining goes through the workspace's
-# owner (invitation or member re-add), not through plan onboarding.
-MEMBERSHIP_INACTIVE_DETAIL = (
-    "membership_inactive: your membership in this workspace was removed; "
-    "ask the workspace owner for an invitation"
-)
+# The one request a removed member may still make (TPO-REMOVE-1): the POST that
+# accepts a new invitation, the sanctioned way back in. The path alone cannot
+# tell it from add-by-uc_uid, so the context is marked membership_removed and
+# only that route's own dependencies let a marked context through, and only for
+# the invitation body.
+_INVITATION_ACCEPT_PATH = re.compile(r"/api/v1/workspaces/[0-9a-fA-F-]{36}/members")
 
 # 403 body for a verified token with NO end-user identity (a service/M2M
 # principal) that tried to enter the self-serve path (TPO-MACH-1). Same
@@ -418,9 +415,10 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
             # allow-cache is not involved). Any error propagates and refuses
             # the request. A PAT is skipped: its fence above already required
             # an active row.
-            if pat_scope is None and await membership_is_removed(
+            membership_removed = pat_scope is None and await membership_is_removed(
                 subject_keys(claims), workspace_id
-            ):
+            )
+            if membership_removed and not _may_be_invitation_accept(request):
                 logger.warning(
                     "membership_inactive: removed member refused workspace=%s uc_uid=%s",
                     workspace_id,
@@ -448,6 +446,7 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
                 authorized_workspace_ids=authorized,
                 scopes=scopes,
                 org_id=org_id,
+                membership_removed=membership_removed,
             )
         except HTTPException as exc:
             headers = None
@@ -471,6 +470,13 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
                 headers=headers,
             )
         return await call_next(request)
+
+
+def _may_be_invitation_accept(request: Request) -> bool:
+    return (
+        request.method == "POST"
+        and _INVITATION_ACCEPT_PATH.fullmatch(request.scope["path"]) is not None
+    )
 
 
 def get_user_bearer(request: Request) -> str | None:
@@ -519,7 +525,12 @@ def caller_is_user_principal(claims: dict[str, Any], settings: Settings) -> bool
     return claims.get("azp") not in service_azp_client_ids(settings)
 
 
-def require_scopes(required: Iterable[str]) -> Callable[[Request], AuthContext]:
+def require_scopes(
+    required: Iterable[str], *, allow_removed: bool = False
+) -> Callable[[Request], AuthContext]:
+    """``allow_removed`` is for the invitation-accept route only: it lets a
+    context marked membership_removed through, and the route must then refuse
+    everything but the invitation (TPO-REMOVE-1)."""
     required_set = set(required)
 
     def dependency(request: Request) -> AuthContext:
@@ -528,6 +539,10 @@ def require_scopes(required: Iterable[str]) -> Callable[[Request], AuthContext]:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="not authenticated",
+            )
+        if ctx.membership_removed and not allow_removed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail=MEMBERSHIP_INACTIVE_DETAIL
             )
         if "taxplan:admin" in ctx.scopes:
             return ctx
