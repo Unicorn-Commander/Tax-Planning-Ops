@@ -21,7 +21,12 @@ from app.services.members import (
     list_members,
     remove_member,
 )
-from app.services.workspaces import create_workspace, list_my_memberships, rename_workspace
+from app.services.workspaces import (
+    create_workspace,
+    list_my_memberships,
+    rename_workspace,
+    subject_keys,
+)
 
 router = APIRouter(prefix="/workspaces", tags=["workspaces"])
 
@@ -157,6 +162,7 @@ async def post_workspace_member(
                 workspace_id=workspace_id,
                 actor_uc_uid=ctx.uc_uid,
                 raw_token=payload.invitation_token,
+                subject_keys=subject_keys(ctx.claims),
             )
         else:
             _require_selected_workspace(workspace_id, ctx)

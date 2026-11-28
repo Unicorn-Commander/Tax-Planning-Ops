@@ -11,17 +11,19 @@ its P0001.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError as SADBAPIError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.db.session import bind_session_context
 from app.models.membership import WorkspaceMembership
 from app.services.audit import append_audit_event
 from app.services.member_tokens import generate_invitation_token
+from app.services.workspaces import membership_states
 
 # Fixed in the workspace_invitation_create definer (0024).
 INVITATION_TTL_DAYS = 7
@@ -206,12 +208,59 @@ async def create_invitation(
     return {"invitation_token": raw_token, "expires_at": expires_at}
 
 
+async def _refuse_if_invited_before_removal(
+    db: AsyncSession,
+    *,
+    workspace_id: UUID,
+    actor_uc_uid: str,
+    subject_keys: Sequence[str],
+    invitation_id: UUID,
+) -> None:
+    """TPO-REMOVE-1: an invitation issued BEFORE the person was removed must not
+    undo the removal (a member could otherwise keep one unused and walk back
+    in). Called after the accept definer, inside its savepoint.
+
+    The removal is read on a SECOND connection: this transaction already sees
+    its own restored row, the other one sees what is committed, including a
+    removal that committed while the definer waited for the row lock. That lock
+    is held now, so no later removal of this row can slip in before our commit.
+    Any of the person's keys counts; an already active row of the actor's own
+    is not revived by anything, so it needs no check.
+
+    Both instants are database times: deleted_at, and the invitation's creation
+    taken from the definer's expiry (created + the fixed TTL) in its journal
+    event. The app role cannot read workspace_invitation, and the journal is
+    append-only and written with the invitation. No event: refused."""
+    engine = AsyncEngine(db.get_bind().engine)
+    async with AsyncSession(engine) as committed:
+        states = await membership_states(committed, subject_keys, (workspace_id,))
+    rows = states.get(workspace_id, {})
+    if actor_uc_uid in rows and rows[actor_uc_uid] is None:
+        return
+    removed_at = max((at for at in rows.values() if at is not None), default=None)
+    if removed_at is None:
+        return
+    invited_at = await db.scalar(
+        text(
+            "SELECT CAST(payload->>'expires_at' AS timestamptz) - make_interval(days => :ttl) "
+            "FROM audit_journal WHERE workspace_id = :ws AND aggregate_id = :invitation "
+            "AND event_type = 'workspace.invitation.created'"
+        ),
+        {"ttl": INVITATION_TTL_DAYS, "ws": workspace_id, "invitation": invitation_id},
+    )
+    if invited_at is None or invited_at <= removed_at:
+        raise InvalidInvitationError(
+            "invitation was issued before your removal; ask the workspace owner for a new one"
+        )
+
+
 async def accept_invitation(
     db: AsyncSession,
     *,
     workspace_id: UUID,
     actor_uc_uid: str,
     raw_token: str,
+    subject_keys: Sequence[str] | None = None,
 ) -> WorkspaceMembership:
     """Atomically consume an invitation and add the accepting subject.
 
@@ -219,15 +268,24 @@ async def accept_invitation(
     target workspace and that current_uc_uid() is the invitation's bound
     invitee, then adds that subject. The audit row is stamped for the invitation's workspace,
     re-binding the GUC so the row lands there even when the request's active
-    workspace differs."""
+    workspace differs. ``subject_keys`` are all the keys the actor's rows can be
+    stored under (default: the actor's own)."""
     await bind_session_context(db, str(workspace_id), actor_uc_uid)
-    try:
-        invitation_id = await db.scalar(
-            text("SELECT workspace_membership_accept_invitation(:ws, :token)"),
-            {"ws": workspace_id, "token": raw_token},
+    async with db.begin_nested():
+        try:
+            invitation_id = await db.scalar(
+                text("SELECT workspace_membership_accept_invitation(:ws, :token)"),
+                {"ws": workspace_id, "token": raw_token},
+            )
+        except SADBAPIError as exc:
+            raise _db_error(exc) from exc
+        await _refuse_if_invited_before_removal(
+            db,
+            workspace_id=workspace_id,
+            actor_uc_uid=actor_uc_uid,
+            subject_keys=(actor_uc_uid,) if subject_keys is None else subject_keys,
+            invitation_id=invitation_id,
         )
-    except SADBAPIError as exc:
-        raise _db_error(exc) from exc
     db.expire_all()
     member = await _active_membership(
         db, workspace_id=workspace_id, uc_uid=actor_uc_uid

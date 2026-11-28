@@ -88,31 +88,29 @@ def subject_keys(claims: dict[str, Any]) -> tuple[str, ...]:
 
 
 async def membership_states(
-    keys: Sequence[str], workspace_ids: Iterable[uuid.UUID]
+    session: AsyncSession, keys: Sequence[str], workspace_ids: Iterable[uuid.UUID]
 ) -> dict[uuid.UUID, dict[str, datetime | None]]:
     """workspace -> {key -> deleted_at (None: an active row)}, for every row
     stored under ``keys`` in ``workspace_ids``; no row, no entry.
 
-    One session, one read per key with that key bound (RLS only shows the bound
-    subject's rows) AND named in the query: RLS is never the only user filter
-    here, or a session that bypasses it would judge one person by another's
-    row. Not cached: a removal is seen by the next request. ANY error
-    propagates; the caller must refuse, never read it as "not removed"."""
+    One read per key with that key bound (RLS only shows the bound subject's
+    rows) AND named in the query: RLS is never the only user filter here, or a
+    session that bypasses it would judge one person by another's row. Rebinds
+    the session's uc_uid. Not cached: a removal is seen by the next request.
+    ANY error propagates; the caller must refuse, never read it as "not
+    removed"."""
     wanted = set(workspace_ids)
     states: dict[uuid.UUID, dict[str, datetime | None]] = {}
-    if not keys or not wanted:
-        return states
-    async with async_session_maker() as session:
-        for key in keys:
-            await _set_uc_uid(session, key)
-            rows = await session.execute(
-                select(WorkspaceMembership.workspace_id, WorkspaceMembership.deleted_at).where(
-                    WorkspaceMembership.user_uc_uid == key,
-                    WorkspaceMembership.workspace_id.in_(wanted),
-                )
+    for key in keys if wanted else ():
+        await _set_uc_uid(session, key)
+        rows = await session.execute(
+            select(WorkspaceMembership.workspace_id, WorkspaceMembership.deleted_at).where(
+                WorkspaceMembership.user_uc_uid == key,
+                WorkspaceMembership.workspace_id.in_(wanted),
             )
-            for workspace_id, deleted_at in rows:
-                states.setdefault(workspace_id, {})[key] = deleted_at
+        )
+        for workspace_id, deleted_at in rows:
+            states.setdefault(workspace_id, {})[key] = deleted_at
     return states
 
 
@@ -123,7 +121,10 @@ async def removed_workspace_ids(
     soft-deleted row under some key and an ACTIVE row under none (an old row
     removed beside a live one leaves the person in). No row at all is not a
     removal: managed access stays Ops-Center-owned."""
-    states = await membership_states(keys, workspace_ids)
+    if not keys:
+        return set()
+    async with async_session_maker() as session:
+        states = await membership_states(session, keys, workspace_ids)
     return {ws for ws, rows in states.items() if None not in rows.values()}
 
 

@@ -662,3 +662,135 @@ async def test_a_marked_context_is_refused_behind_the_path_check(
         response = client.request(method, url, headers=member, json=body)
         assert response.status_code == 403, (method, url, response.text)
         assert response.json()["detail"].startswith(INACTIVE)
+
+
+async def test_an_invitation_older_than_the_removal_does_not_undo_it(
+    make_client: Any, admin_conn: Any
+) -> None:
+    """A member keeps an unused invitation, is removed, and tries to walk back
+    in with it: refused, the tombstone and the invitation stay as they were.
+    A new invitation works."""
+    client = make_client()
+    owner_sub, member_key = f"fictional-owner-{uuid4()}", f"fictional-member-{uuid4()}"
+    firm_ws = uuid4()
+    await _seed_firm(admin_conn, owner_sub, firm_ws)
+    owner = _auth(_sign(owner_sub, workspace_id=str(firm_ws)))
+    member = _auth(_sign(member_key, workspace_id=str(firm_ws)))
+    members = f"/api/v1/workspaces/{firm_ws}/members"
+    first, kept = (_invite(client, owner, firm_ws, member_key) for _ in range(2))
+    assert client.post(members, headers=member, json={"invitation_token": first}).status_code == 201
+    assert client.delete(f"{members}/{member_key}", headers=owner).status_code == 200
+
+    stale = client.post(members, headers=member, json={"invitation_token": kept})
+    assert stale.status_code == 400, stale.text
+    assert "before your removal" in stale.json()["detail"]
+    assert await _tombstone(admin_conn, member_key, firm_ws) is True
+    assert client.get("/api/v1/clients", headers=member).status_code == 403
+    open_invitations = await admin_conn.fetchval(
+        "SELECT count(*) FROM workspace_invitation "
+        "WHERE workspace_id = $1 AND consumed_at IS NULL",
+        str(firm_ws),
+    )
+    assert open_invitations == 1
+
+    new = _invite(client, owner, firm_ws, member_key)
+    assert client.post(members, headers=member, json={"invitation_token": new}).status_code == 201
+    assert client.get("/api/v1/clients", headers=member).status_code == 200
+
+
+async def test_an_old_invitation_to_the_other_key_does_not_undo_a_removal(
+    make_client: Any, admin_conn: Any
+) -> None:
+    """Invited by uc_uid, added and removed by sub: the invitation is older than
+    the removal and has no row of its own key to meet, yet must not bring them
+    back. Also from another workspace, where the gate does not run."""
+    client = make_client()
+    owner_sub, sub, uid = f"fictional-owner-{uuid4()}", str(uuid4()), f"fictional-uid-{uuid4()}"
+    firm_ws, other_ws = uuid4(), uuid4()
+    await _seed_firm(admin_conn, owner_sub, firm_ws)
+    await _seed_firm(admin_conn, f"fictional-owner-{uuid4()}", other_ws)
+    owner = _auth(_sign(owner_sub, workspace_id=str(firm_ws)))
+    claims = {"uc_uid": uid, "workspaces": [str(firm_ws), str(other_ws)]}
+    member = _auth(_sign(sub, workspace_id=str(firm_ws), **claims))
+    members = f"/api/v1/workspaces/{firm_ws}/members"
+    kept = _invite(client, owner, firm_ws, uid)
+    assert client.post(members, headers=owner, json={"uc_uid": sub}).status_code == 201
+    assert client.delete(f"{members}/{sub}", headers=owner).status_code == 200
+    for headers in (member, {**member, "X-Workspace-Id": str(other_ws)}):
+        stale = client.post(members, headers=headers, json={"invitation_token": kept})
+        assert stale.status_code == 400, stale.text
+    assert client.get("/api/v1/clients", headers=member).status_code == 403
+    assert (
+        await admin_conn.fetchval(
+            "SELECT count(*) FROM workspace_membership WHERE user_uc_uid = $1", uid
+        )
+        == 0
+    )
+
+
+async def test_removal_that_commits_while_an_accept_waits_is_not_undone(admin_conn: Any) -> None:
+    """The overlap, forced: the owner's removal holds the row, the member's
+    accept of an older invitation waits for it, the removal commits. The accept
+    definer then sees (and would restore) the soft-deleted row: it must be
+    refused and the row must stay removed."""
+    import asyncio
+
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    from app.db.session import bind_session_context
+    from app.services import members
+
+    owner_sub, member_key = f"fictional-owner-{uuid4()}", f"fictional-member-{uuid4()}"
+    firm_ws = uuid4()
+    await _seed_firm(admin_conn, owner_sub, firm_ws)
+    dsn = os.environ.get("TPO_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("TPO_TEST_DATABASE_URL not set")
+    engine = create_async_engine(
+        dsn.replace("postgresql://", "postgresql+asyncpg://", 1), poolclass=NullPool
+    )
+    try:
+        async with AsyncSession(engine) as db:
+            await bind_session_context(db, str(firm_ws), owner_sub)
+            await members.add_member(
+                db, workspace_id=firm_ws, actor_uc_uid=owner_sub, member_uc_uid=member_key
+            )
+            kept = await members.create_invitation(
+                db, workspace_id=firm_ws, actor_uc_uid=owner_sub, invitee_uc_uid=member_key
+            )
+            await db.commit()
+
+        async def accept() -> None:
+            async with AsyncSession(engine) as db:
+                await members.accept_invitation(
+                    db,
+                    workspace_id=firm_ws,
+                    actor_uc_uid=member_key,
+                    raw_token=str(kept["invitation_token"]),
+                )
+                await db.commit()
+
+        async with AsyncSession(engine) as removing:
+            await bind_session_context(removing, str(firm_ws), owner_sub)
+            await removing.execute(
+                text("SELECT workspace_membership_remove_member(:ws, :member)"),
+                {"ws": firm_ws, "member": member_key},
+            )
+            accepting = asyncio.create_task(accept())
+            for _ in range(100):
+                waiting = await admin_conn.fetchval(
+                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                    "AND query LIKE '%workspace_membership_accept_invitation%'"
+                )
+                if waiting:
+                    break
+                await asyncio.sleep(0.05)
+            assert waiting == 1
+            await removing.commit()
+        with pytest.raises(members.InvalidInvitationError, match="before your removal"):
+            await accepting
+        assert await _tombstone(admin_conn, member_key, firm_ws) is True
+    finally:
+        await engine.dispose()

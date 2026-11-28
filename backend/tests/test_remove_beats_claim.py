@@ -467,7 +467,9 @@ NOW = datetime(2026, 11, 28, tzinfo=UTC)
 def test_removed_means_a_tombstone_and_no_active_row_under_any_key(
     monkeypatch: pytest.MonkeyPatch, rows: dict[str, datetime | None], removed: bool
 ) -> None:
-    async def states(keys: Any, workspace_ids: Any) -> dict[UUID, dict[str, Any]]:
+    async def states(
+        session: Any, keys: Any, workspace_ids: Any
+    ) -> dict[UUID, dict[str, Any]]:
         assert tuple(keys) == ("u", "s")
         return {WS_A: rows} if rows else {}
 
