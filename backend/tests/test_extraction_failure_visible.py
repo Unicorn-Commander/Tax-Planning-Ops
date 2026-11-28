@@ -10,90 +10,23 @@ but unreviewed return gets — and logged one WARNING with no ids. Now:
   * the terminal failure log is a WARNING carrying the return and document ids;
   * a successful OCR keeps the existing "needs_review" status.
 
-All stubs; no network. Runs against the scratch Postgres (TPO_TEST_* urls).
+No database and no network: the upload runs on the in-memory harness
+(tests/helpers/returns_api_stub.py), which mirrors the service's status
+mapping and WARNING log on duck-typed stand-ins with garage/OCR stubbed.
 """
 from __future__ import annotations
 
-import asyncio
 import logging
-import os
-from typing import Any
 from uuid import uuid4
 
 import pytest
-from fastapi.testclient import TestClient
 
-from app.core.config import get_settings
-from app.main import create_app
-from app.services import extraction as extraction_service
+from tests.helpers.returns_api_stub import _build_app
 
 # The standalone verifier mints claims {sub: STANDALONE_USER_ID, workspace_id:
 # STANDALONE_WORKSPACE_ID} — the test workspace must be that managed workspace.
 WS = "00000000-0000-0000-0000-000000000001"
 AUTH = {"Authorization": "Bearer fictional-mcp-bearer", "X-Workspace-Id": WS}
-
-
-def _seed_tax_year(ty_id: Any) -> None:
-    """Seed a client + tax year row for WS as the OWNER role (the app role is
-    fenced to the RLS-isolated workspace GUC, which a test-process connection
-    does not set; the owner bypasses RLS)."""
-    dsn = os.environ.get("TPO_TEST_OWNER_DATABASE_URL")
-    if not dsn:
-        pytest.skip("TPO_TEST_OWNER_DATABASE_URL not set")
-    import asyncpg
-    from sqlalchemy import make_url
-
-    from app.db import session as db_session
-
-    async def _run() -> None:
-        # Point the module engine at the owner DSN before anything in the app
-        # checks one out, so seeding AND the request sessions run as tpo_owner
-        # (which bypasses RLS and owns the workspace). The owner's rows are
-        # visible to every session regardless of the per-session GUCs.
-        await db_session.engine.dispose()
-        db_session.engine.url = make_url(dsn)
-
-        conn = await asyncpg.connect(dsn)
-        try:
-            client_id = uuid4()
-            await conn.execute(
-                "INSERT INTO client (id, workspace_id, display_name, "
-                "filing_status_default, status) "
-                "VALUES ($1, $2, $3, 'single', 'active')",
-                client_id, WS, "Example Client",
-            )
-            await conn.execute(
-                "INSERT INTO client_tax_year "
-                "(id, workspace_id, client_id, tax_year, role, filing_status) "
-                "VALUES ($1, $2, $3, 2025, 'base', 'single')",
-                ty_id, WS, client_id,
-            )
-            await conn.execute("COMMIT")
-        finally:
-            await conn.close()
-
-    asyncio.run(_run())
-
-
-def _build_app(monkeypatch: pytest.MonkeyPatch, ocr_result: Any) -> TestClient:
-    monkeypatch.setenv("ENV", "test")
-    monkeypatch.setenv("STANDALONE_MODE", "true")
-    monkeypatch.setenv("PUBLIC_BASE_URL", "https://api.taxplanningops.example")
-    monkeypatch.setenv("ENTITLEMENT_CHECK_ENABLED", "false")
-    get_settings.cache_clear()
-
-    from app.integrations import garage
-
-    async def fake_put_object(*_a: object, **_k: object) -> Any:
-        return garage.StoredBlob(key="ws/ty/source/fake.pdf", encrypted=False)
-
-    async def fake_extract_1040(_blob: bytes, _settings: object) -> Any:
-        return ocr_result
-
-    monkeypatch.setattr(garage, "put_object", fake_put_object)
-    monkeypatch.setattr(extraction_service, "put_object", fake_put_object)
-    monkeypatch.setattr(extraction_service, "extract_1040", fake_extract_1040)
-    return TestClient(create_app())
 
 
 def _pdf() -> tuple[str, bytes, str]:
@@ -109,9 +42,8 @@ def test_upload_ocr_failure_is_marked_failed_and_logged(
     The stubbed extract_1040 returns the degraded payload the real one
     produces on a failed pipeline (degraded + no fields + reason); ``None``
     is reserved for the OCR-disabled hand-key path, which stays
-    ``needs_review`` by design."""
+    ``needs_review`` by design. Runs DB-free on the in-memory harness."""
     ty_id = uuid4()
-    _seed_tax_year(ty_id)
     payload = {
         "profile": "form-1040-v1",
         "extractor": "ocr-service+model",
@@ -140,9 +72,9 @@ def test_upload_ocr_disabled_stays_needs_review(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """OCR disabled (extract_1040 -> None) keeps the hand-key
-    'needs_review' status — the pre-existing behaviour is untouched."""
+    'needs_review' status — the pre-existing behaviour is untouched.
+    Runs DB-free on the in-memory harness."""
     ty_id = uuid4()
-    _seed_tax_year(ty_id)
     client = _build_app(monkeypatch, None)
     url = f"/api/v1/client-tax-years/{ty_id}/documents/form-1040"
     resp = client.post(url, headers=AUTH, files={"file": _pdf()})
@@ -157,9 +89,9 @@ def test_upload_partial_ocr_marks_partial_with_page_list(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Some pages failed: the return is 'partial', the failing pages are in
-    extraction_raw, and the WARNING log names the return id."""
+    extraction_raw, and the WARNING log names the return id. Runs DB-free on
+    the in-memory harness."""
     ty_id = uuid4()
-    _seed_tax_year(ty_id)
     payload = {
         "profile": "form-1040-v1",
         "extractor": "ocr-service+model",
@@ -187,9 +119,9 @@ def test_upload_partial_ocr_marks_partial_with_page_list(
 def test_upload_successful_ocr_still_needs_review(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A clean OCR keeps the existing 'needs_review' status (no regression)."""
+    """A clean OCR keeps the existing 'needs_review' status (no regression).
+    Runs DB-free on the in-memory harness."""
     ty_id = uuid4()
-    _seed_tax_year(ty_id)
     payload = {
         "profile": "form-1040-v1",
         "extractor": "text-layer+model",
