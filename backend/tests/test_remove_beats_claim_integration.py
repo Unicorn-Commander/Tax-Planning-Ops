@@ -14,8 +14,8 @@ is refused the same way. A claim user with NO row keeps 200; a removed member
 re-added through the sanctioned path (owner member re-add, which restores
 deleted_at) gets 200 again; a member removed from workspace A still reaches
 workspace B (the tombstone is per workspace); a database error on the
-membership read fails closed (the app role's SELECT is revoked for the test
-connection's duration, and the request is 5xx, never an admission). Service
+membership read fails closed (the app role's SELECT is revoked for the length
+of one request, which is a 500, never an admission). Service
 accounts and PATs are covered by the unit file. Ops-Center and the Keycloak
 JWKS are an httpx.MockTransport: no network. All subjects, orgs and hosts are
 fictional.
@@ -176,7 +176,8 @@ def make_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., Any]]
     monkeypatch.setattr(httpx, "AsyncClient", factory)
     getattr(control_plane, "clear_entitlement_cache", lambda: None)()
     get_settings.cache_clear()
-    client = TestClient(create_app())
+    # An unhandled error must be seen the way a caller sees it: as a 500.
+    client = TestClient(create_app(), raise_server_exceptions=False)
     client.__enter__()
     opened.append(client)
     try:
@@ -428,20 +429,13 @@ async def test_removed_from_a_still_reaches_b(make_client: Any, admin_conn: Any)
     assert reached_b.status_code == 200, reached_b.text
 
 
-async def test_membership_read_error_fails_closed(
-    admin_conn: Any,
-) -> None:
-    """A database error on the tombstone read fails closed: the request is
-    refused (5xx), never an admission. Simulated with the REAL lookup against
-    a REAL database failure: the app role's SELECT on workspace_membership is
-    revoked for this test's duration (restored in teardown), so the
-    middleware's membership_is_removed hits 'permission denied' and must
-    refuse the request instead of admitting it. No app is needed for the
-    refusal itself — it is asserted on the lookup the middleware awaits."""
-    from sqlalchemy.exc import DBAPIError
-
-    from app.core import auth as authmod
-
+async def test_membership_read_error_fails_closed(make_client: Any, admin_conn: Any) -> None:
+    """A REAL database failure on the tombstone read, driven through the whole
+    app: the app role loses SELECT on workspace_membership, so the middleware's
+    lookup dies with 'permission denied'. A caller whose claim admits them a
+    moment earlier (and again once the grant is back) must get an error, never
+    the route. The request runs on the client fixture's loop, which disposes
+    the app's pool on exit: the test's own loop never touches the app engine."""
     sub = f"fictional-outage-{uuid4()}"
     firm_ws = uuid4()
     await admin_conn.execute(
@@ -450,25 +444,26 @@ async def test_membership_read_error_fails_closed(
         FIRM_NAME,
         ORG_A,
     )
-    await admin_conn.execute(
-        "INSERT INTO workspace_membership "
-        "(id, user_uc_uid, workspace_id, workspace_name, role) "
-        "VALUES (gen_random_uuid(), $1, $2, $3, 'member')",
-        sub,
-        str(firm_ws),
-        FIRM_NAME,
-    )
+    token = _sign(sub, workspace_id=str(firm_ws))
+    client = make_client()
+    assert client.get("/api/v1/clients", headers=_auth(token)).status_code == 200
     try:
         await admin_conn.execute(
             "REVOKE SELECT ON workspace_membership FROM tax_planning_ops_app"
         )
-        with pytest.raises(DBAPIError, match="permission denied"):
-            await authmod.membership_is_removed(sub, firm_ws)
-        # The middleware treats ANY raised lookup as a refusal (fail closed):
-        # a failure is never an admission.
+        during = client.get("/api/v1/clients", headers=_auth(token))
+        during_write = client.post(
+            "/api/v1/clients",
+            headers=_auth(token),
+            json={"display_name": "Fictional Outage Client"},
+        )
     finally:
         await admin_conn.execute(
             "GRANT SELECT ON workspace_membership TO tax_planning_ops_app"
         )
-    # Restored: the same lookup now answers (the row is active, not removed).
-    assert await authmod.membership_is_removed(sub, firm_ws) is False
+    assert during.status_code == 500
+    assert during_write.status_code == 500
+    # Restored: the same bearer is admitted again, and the write never landed.
+    after = client.get("/api/v1/clients", headers=_auth(token))
+    assert after.status_code == 200
+    assert "Fictional Outage Client" not in after.text
