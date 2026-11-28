@@ -594,6 +594,26 @@ async def test_removed_member_comes_back_by_a_new_invitation(
     assert client.get("/api/v1/clients", headers=member).status_code == 200
 
 
+async def test_removed_member_may_accept_an_invitation_to_another_workspace(
+    make_client: Any, admin_conn: Any
+) -> None:
+    """Removed from their only workspace and invited to another: they get in
+    there, and stay out of the first."""
+    client = make_client()
+    ws_a, _, member, member_key = await _removed_member(client, admin_conn)
+    ws_b, owner_b = uuid4(), f"fictional-owner-{uuid4()}"
+    await _seed_firm(admin_conn, owner_b, ws_b)
+    raw = _invite(client, _auth(_sign(owner_b, workspace_id=str(ws_b))), ws_b, member_key)
+    accepted = client.post(
+        f"/api/v1/workspaces/{ws_b}/members", headers=member, json={"invitation_token": raw}
+    )
+    assert accepted.status_code == 201, accepted.text
+    in_b = {**member, "X-Workspace-Id": str(ws_b)}
+    assert client.get("/api/v1/clients", headers=in_b).status_code == 200
+    assert client.get("/api/v1/clients", headers=member).status_code == 403
+    assert await _tombstone(admin_conn, member_key, ws_a) is True
+
+
 async def test_removed_member_gets_nothing_else_out_of_the_accept_route(
     make_client: Any, admin_conn: Any
 ) -> None:
@@ -780,13 +800,16 @@ async def test_removal_that_commits_while_an_accept_waits_is_not_undone(admin_co
 
         async def accept() -> None:
             async with AsyncSession(engine) as db:
-                await members.accept_invitation(
-                    db,
-                    workspace_id=firm_ws,
-                    actor_uc_uid=member_key,
-                    raw_token=str(kept["invitation_token"]),
-                )
-                await db.commit()
+                try:
+                    await members.accept_invitation(
+                        db,
+                        workspace_id=firm_ws,
+                        actor_uc_uid=member_key,
+                        raw_token=str(kept["invitation_token"]),
+                    )
+                finally:
+                    # Even a caller that swallows the refusal and commits.
+                    await db.commit()
 
         async with AsyncSession(engine) as removing:
             await bind_session_context(removing, str(firm_ws), owner_sub)
