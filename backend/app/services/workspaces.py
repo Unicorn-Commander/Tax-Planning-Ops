@@ -56,6 +56,30 @@ async def is_workspace_member(uc_uid: str, workspace_id: uuid.UUID) -> bool:
         return found is not None
 
 
+async def membership_is_removed(uc_uid: str, workspace_id: uuid.UUID) -> bool:
+    """TPO-REMOVE-1: True when an app-side removal (a soft delete that sets
+    ``deleted_at``) is on record for (workspace, user). The tombstone beats the
+    token's workspace claim: a member an owner removed in the app must not keep
+    transacting on a token that still carries the claim while Ops-Center still
+    grants the app. A user with NO row at all is NOT 'removed' — managed access
+    stays Ops-Center-owned and keeps the claim admission. The subject is keyed
+    on ``user_uc_uid``, the single key every membership writer stores (Keycloak
+    ``uc_uid`` or ``sub``, as stamped on the row by the definer functions; no
+    email or other key exists in the table). Runs in its own uc_uid-scoped
+    session like ``is_workspace_member``; ANY error propagates to the caller,
+    which must fail closed (never treat a lookup failure as 'not removed')."""
+    if not uc_uid:
+        return False
+    async with async_session_maker() as session:
+        await _set_uc_uid(session, uc_uid)
+        removed = await session.scalar(
+            select(WorkspaceMembership.deleted_at.is_not(None)).where(
+                WorkspaceMembership.workspace_id == workspace_id
+            )
+        )
+        return bool(removed)
+
+
 async def workspace_org(workspace_id: uuid.UUID) -> uuid.UUID | None:
     """The Ops-Center org a workspace is bound to (None: no row, or not bound).
 
