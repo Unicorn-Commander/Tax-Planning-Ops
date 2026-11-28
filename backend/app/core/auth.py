@@ -23,7 +23,7 @@ from app.security.pat import (
     looks_like_pat,
     touch_last_used,
 )
-from app.services.workspaces import is_workspace_member, workspace_org
+from app.services.workspaces import is_workspace_member, membership_is_removed, workspace_org
 
 logger = logging.getLogger("tax_planning_ops.entitlement")
 
@@ -44,6 +44,17 @@ _SELF_SERVE_SCOPES = frozenset({"taxplan:advisor"})
 
 # 403 body for a caller whose Ops-Center org lacks tax_ops_access.
 NOT_ENTITLED_DETAIL = "Tax-Planning-Ops is not included in your plan"
+
+# 403 body for a caller whose app-side membership was removed (TPO-REMOVE-1):
+# the soft-delete tombstone (workspace_membership.deleted_at) beats the token's
+# workspace claim. Deliberately NOT the "not included in your plan" body: the
+# caller IS entitled — they were removed from the workspace in the app, and the
+# body says so. No onboarding link: re-joining goes through the workspace's
+# owner (invitation or member re-add), not through plan onboarding.
+MEMBERSHIP_INACTIVE_DETAIL = (
+    "membership_inactive: your membership in this workspace was removed; "
+    "ask the workspace owner for an invitation"
+)
 
 # 403 body for a verified token with NO end-user identity (a service/M2M
 # principal) that tried to enter the self-serve path (TPO-MACH-1). Same
@@ -391,6 +402,37 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail="workspace selector is not authorized for this token",
                     )
+            # TPO-REMOVE-1: the claim success path above admits on the token's
+            # workspace_id claim + the Ops-Center door alone and never read
+            # workspace_membership. An app-side removal is a SOFT delete
+            # (deleted_at set, the row kept), so a removed member kept full
+            # read/write on a token that still carries the claim. The tombstone
+            # now beats the claim on every path that admits on a selected
+            # workspace (REST and the MCP door, which re-authenticates here):
+            # a (workspace, user) row with deleted_at set -> 403. A user with NO
+            # row at all is not "removed" — managed access stays
+            # Ops-Center-owned — and an active row is unchanged. The lookup is
+            # keyed on user_uc_uid, the single key every membership writer
+            # stores (uc_uid or sub; no email key exists in the table). It is
+            # NOT cached — a removal takes effect on the next request, the same
+            # instant the door's own 60-second allow-cache stops covering the
+            # caller. ANY error here propagates and the request is refused
+            # (fail closed: a failed lookup must never become an admission).
+            # A token with neither uc_uid nor sub has no row to read and is
+            # skipped, keeping the managed path for such tokens unchanged.
+            if (uc_uid or claims.get("sub")) and await membership_is_removed(
+                uc_uid, workspace_id
+            ):
+                logger.warning(
+                    "membership_inactive: removed member admitted-by-claim refused "
+                    "workspace=%s uc_uid=%s",
+                    workspace_id,
+                    uc_uid,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=MEMBERSHIP_INACTIVE_DETAIL,
+                )
             if org_id is not None and workspace_id != target:
                 # Never let an answer for one workspace's org admit another.
                 raise HTTPException(
