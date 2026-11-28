@@ -794,3 +794,46 @@ async def test_removal_that_commits_while_an_accept_waits_is_not_undone(admin_co
         assert await _tombstone(admin_conn, member_key, firm_ws) is True
     finally:
         await engine.dispose()
+
+
+async def test_readers_of_the_claims_skip_a_removed_workspace(
+    make_client: Any, admin_conn: Any
+) -> None:
+    """Removed from A, a member of B, claims for both. From B: /me does not
+    offer A, and no PAT can be minted for A (alone or beside B). A claim for C,
+    where there is no row at all, stays offered and mintable."""
+    client = make_client()
+    ws_a, _, _, member_key = await _removed_member(client, admin_conn)
+    ws_b, ws_c = uuid4(), uuid4()
+    owner_b = f"fictional-owner-{uuid4()}"
+    await _seed_firm(admin_conn, owner_b, ws_b)
+    await _seed_firm(admin_conn, f"fictional-owner-{uuid4()}", ws_c)
+    added = client.post(
+        f"/api/v1/workspaces/{ws_b}/members",
+        headers=_auth(_sign(owner_b, workspace_id=str(ws_b))),
+        json={"uc_uid": member_key},
+    )
+    assert added.status_code == 201
+    claims = {"workspace_id": str(ws_a), "workspaces": [str(ws_a), str(ws_b), str(ws_c)]}
+    from_b = {
+        **_auth(_sign(member_key, **claims)),
+        "X-Workspace-Id": str(ws_b),
+    }
+    me = client.get("/api/v1/me", headers=from_b)
+    assert me.status_code == 200, me.text
+    assert set(me.json()["authorized_workspace_ids"]) == {str(ws_b), str(ws_c)}
+    assert [w["workspaceId"] for w in me.json()["workspaces"]] == [str(ws_b)]
+    for scope in ([ws_a], [ws_b, ws_a]):
+        refused = client.post(
+            "/api/v1/auth/pats",
+            headers=from_b,
+            json={"name": "fictional", "workspace_scope": [str(w) for w in scope]},
+        )
+        assert refused.status_code == 403, refused.text
+        assert str(ws_a) in refused.json()["detail"]
+        assert str(ws_b) not in refused.json()["detail"]
+    for scope in (None, [str(ws_b)], [str(ws_c)]):
+        minted = client.post(
+            "/api/v1/auth/pats", headers=from_b, json={"name": "f", "workspace_scope": scope}
+        )
+        assert minted.status_code == 201, minted.text
