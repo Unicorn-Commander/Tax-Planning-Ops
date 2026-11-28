@@ -21,8 +21,8 @@ JWKS are an httpx.MockTransport: no network. All subjects, orgs and hosts are
 fictional.
 
 Skips unless TPO_TEST_OWNER_DATABASE_URL points at a migrated DB and the app's
-DATABASE_URL points at the same DB as the NOBYPASSRLS app role (like
-test_entitlement_door_integration.py).
+DATABASE_URL (and TPO_TEST_DATABASE_URL) point at the same DB as the NOBYPASSRLS
+app role; in CI's integration run a skip is a failure (_database_or_fail).
 """
 
 from __future__ import annotations
@@ -114,11 +114,25 @@ def _sign(sub: str, **extra: Any) -> str:
     return encoded
 
 
+DATABASE_ENV = ("DATABASE_URL", "TPO_TEST_DATABASE_URL", "TPO_TEST_OWNER_DATABASE_URL")
+
+
+@pytest.fixture(autouse=True)
+def _database_or_fail(request: pytest.FixtureRequest) -> None:
+    """Skip without a database, except where the suite claims to have one: in a
+    ``-m integration`` run in CI, or with the app's DATABASE_URL set, a skip of
+    this file is a failure (the fence would go untested with a green run)."""
+    missing = [name for name in DATABASE_ENV if not os.environ.get(name)]
+    if not missing:
+        return
+    integration_run = request.config.option.markexpr == "integration"
+    if integration_run and (os.environ.get("CI") or os.environ.get("DATABASE_URL")):
+        pytest.fail(f"must not be skipped in an integration run; not set: {missing}")
+    pytest.skip(f"not set: {missing}")
+
+
 def _owner_dsn() -> str:
-    dsn = os.environ.get("TPO_TEST_OWNER_DATABASE_URL")
-    if not dsn:
-        pytest.skip("TPO_TEST_OWNER_DATABASE_URL not set")
-    return dsn
+    return os.environ["TPO_TEST_OWNER_DATABASE_URL"]
 
 
 @pytest.fixture
@@ -134,7 +148,6 @@ async def admin_conn():
 def make_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., Any]]:
     """Build the real app with the door ON and a fake Ops-Center (always
     entitled in org A) + the Keycloak JWKS; no network."""
-    _owner_dsn()
     import asyncio
 
     from starlette.testclient import TestClient
@@ -750,9 +763,7 @@ async def test_removal_that_commits_while_an_accept_waits_is_not_undone(admin_co
     owner_sub, member_key = f"fictional-owner-{uuid4()}", f"fictional-member-{uuid4()}"
     firm_ws = uuid4()
     await _seed_firm(admin_conn, owner_sub, firm_ws)
-    dsn = os.environ.get("TPO_TEST_DATABASE_URL")
-    if not dsn:
-        pytest.skip("TPO_TEST_DATABASE_URL not set")
+    dsn = os.environ["TPO_TEST_DATABASE_URL"]
     engine = create_async_engine(
         dsn.replace("postgresql://", "postgresql+asyncpg://", 1), poolclass=NullPool
     )
