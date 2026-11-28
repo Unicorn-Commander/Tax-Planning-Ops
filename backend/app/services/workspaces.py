@@ -19,6 +19,8 @@ database.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterable, Sequence
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import select, text
@@ -49,6 +51,7 @@ async def is_workspace_member(uc_uid: str, workspace_id: uuid.UUID) -> bool:
         await _set_uc_uid(session, uc_uid)
         found = await session.scalar(
             select(WorkspaceMembership.id).where(
+                WorkspaceMembership.user_uc_uid == uc_uid,
                 WorkspaceMembership.workspace_id == workspace_id,
                 WorkspaceMembership.deleted_at.is_(None),
             )
@@ -56,28 +59,78 @@ async def is_workspace_member(uc_uid: str, workspace_id: uuid.UUID) -> bool:
         return found is not None
 
 
-async def membership_is_removed(uc_uid: str, workspace_id: uuid.UUID) -> bool:
-    """TPO-REMOVE-1: True when an app-side removal (a soft delete that sets
-    ``deleted_at``) is on record for (workspace, user). The tombstone beats the
-    token's workspace claim: a member an owner removed in the app must not keep
-    transacting on a token that still carries the claim while Ops-Center still
-    grants the app. A user with NO row at all is NOT 'removed' — managed access
-    stays Ops-Center-owned and keeps the claim admission. The subject is keyed
-    on ``user_uc_uid``, the single key every membership writer stores (Keycloak
-    ``uc_uid`` or ``sub``, as stamped on the row by the definer functions; no
-    email or other key exists in the table). Runs in its own uc_uid-scoped
-    session like ``is_workspace_member``; ANY error propagates to the caller,
-    which must fail closed (never treat a lookup failure as 'not removed')."""
-    if not uc_uid:
+def is_service_account(claims: dict[str, Any]) -> bool:
+    """True only for a client-credentials token: Keycloak stamps ``client_id``
+    (``clientId`` before version 22) on those, and their username is
+    ``service-account-<client>``. Deliberately narrower than "not a user
+    principal": a person's token without a ``uc_uid``, or one a service
+    exchanged on a person's behalf (a service ``azp``), is still a person."""
+    if not (claims.get("client_id") or claims.get("clientId")):
         return False
+    username = claims.get("preferred_username")
+    return not username or str(username).startswith("service-account-")
+
+
+def subject_keys(claims: dict[str, Any]) -> tuple[str, ...]:
+    """Every verified key a person's membership rows can be stored under: the
+    ``uc_uid`` claim and the Keycloak ``sub``. The writers stamp
+    ``current_uc_uid()`` (``uc_uid or sub`` of the request that wrote the row)
+    and an owner may add a subject by either, so one person can own rows under
+    both. An email is never a key. A PAT's claims carry its owner as both. Empty
+    for a service account: an app-side removal does not change its access.
+
+    Known limit: a row stored under ``uc_uid`` is invisible to a token that
+    carries no ``uc_uid`` at all (the two cannot be linked from the token)."""
+    if is_service_account(claims):
+        return ()
+    values = (claims.get("uc_uid"), claims.get("sub"))
+    return tuple(dict.fromkeys(str(value) for value in values if value))
+
+
+async def membership_states(
+    keys: Sequence[str], workspace_ids: Iterable[uuid.UUID]
+) -> dict[uuid.UUID, dict[str, datetime | None]]:
+    """workspace -> {key -> deleted_at (None: an active row)}, for every row
+    stored under ``keys`` in ``workspace_ids``; no row, no entry.
+
+    One session, one read per key with that key bound (RLS only shows the bound
+    subject's rows) AND named in the query: RLS is never the only user filter
+    here, or a session that bypasses it would judge one person by another's
+    row. Not cached: a removal is seen by the next request. ANY error
+    propagates; the caller must refuse, never read it as "not removed"."""
+    wanted = set(workspace_ids)
+    states: dict[uuid.UUID, dict[str, datetime | None]] = {}
+    if not keys or not wanted:
+        return states
     async with async_session_maker() as session:
-        await _set_uc_uid(session, uc_uid)
-        removed = await session.scalar(
-            select(WorkspaceMembership.deleted_at.is_not(None)).where(
-                WorkspaceMembership.workspace_id == workspace_id
+        for key in keys:
+            await _set_uc_uid(session, key)
+            rows = await session.execute(
+                select(WorkspaceMembership.workspace_id, WorkspaceMembership.deleted_at).where(
+                    WorkspaceMembership.user_uc_uid == key,
+                    WorkspaceMembership.workspace_id.in_(wanted),
+                )
             )
-        )
-        return bool(removed)
+            for workspace_id, deleted_at in rows:
+                states.setdefault(workspace_id, {})[key] = deleted_at
+    return states
+
+
+async def removed_workspace_ids(
+    keys: Sequence[str], workspace_ids: Iterable[uuid.UUID]
+) -> set[uuid.UUID]:
+    """The workspaces of ``workspace_ids`` this person was removed from: a
+    soft-deleted row under some key and an ACTIVE row under none (an old row
+    removed beside a live one leaves the person in). No row at all is not a
+    removal: managed access stays Ops-Center-owned."""
+    states = await membership_states(keys, workspace_ids)
+    return {ws for ws, rows in states.items() if None not in rows.values()}
+
+
+async def membership_is_removed(keys: Sequence[str], workspace_id: uuid.UUID) -> bool:
+    """TPO-REMOVE-1: was this person (all their keys) removed from this
+    workspace in the app? See ``removed_workspace_ids``."""
+    return workspace_id in await removed_workspace_ids(keys, (workspace_id,))
 
 
 async def workspace_org(workspace_id: uuid.UUID) -> uuid.UUID | None:

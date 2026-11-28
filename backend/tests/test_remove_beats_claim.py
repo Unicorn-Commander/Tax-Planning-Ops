@@ -7,14 +7,14 @@ row, so a member an owner removed in the app kept full read/write while the
 token carried the claim and Ops-Center still granted the app (REST door; the
 MCP door re-authenticates through the same middleware).
 
-The fix: on the claim success path, a (workspace, user) membership row with
-deleted_at set -> 403 membership_inactive (the tombstone wins; no onboarding
-link). No row at all -> claim admission unchanged (managed access stays
+The fix: on the claim success path, a membership row with deleted_at set under
+any key the token carries (uc_uid, sub), and an active row under none -> 403
+membership_inactive (the tombstone wins; no onboarding link). No row at all -> claim admission unchanged (managed access stays
 Ops-Center-owned). Active row -> unchanged. A database error on the lookup
 fails closed (never an admission). The lookup is not cached: it runs on every
 request that reaches it, the same as today's un-cached is_workspace_member
-call, and no positive result is stored anywhere (the only auth-side cache is
-the door's 60-second Ops-Center allow-cache, which this check supersedes).
+call, and no result is stored anywhere: a removal takes effect on the next
+request (0 s). The door's 60-second Ops-Center allow-cache is not involved.
 
 Drives JWTAuthMiddleware.dispatch directly with a stub Keycloak verifier, a
 fake Ops-Center (httpx.MockTransport) and a scripted tombstone answer: no
@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -37,6 +38,8 @@ from starlette.responses import Response
 from app.core import auth as authmod
 from app.core.config import Settings
 from app.integrations import control_plane
+from app.services import workspaces
+from app.services.workspaces import subject_keys
 
 OPS_CENTER = "https://ops-center.example.com"
 ORG_A = "11111111-2222-4333-8444-555555555555"
@@ -113,11 +116,11 @@ def bound_orgs(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def tombstone(monkeypatch: pytest.MonkeyPatch, removed: set[tuple[str, UUID]]) -> None:
-    """Script the claim-path tombstone answer: (uc_uid, workspace) pairs with a
-    soft-deleted membership row. Nothing is cached — every call re-answers."""
+    """Script the tombstone answer: (key, workspace) pairs with a soft-deleted
+    membership row. Nothing is cached: every call re-answers."""
 
-    async def _removed(uc_uid: str, workspace_id: UUID) -> bool:
-        return (uc_uid, workspace_id) in removed
+    async def _removed(keys: tuple[str, ...], workspace_id: UUID) -> bool:
+        return any((key, workspace_id) in removed for key in keys)
 
     monkeypatch.setattr(authmod, "membership_is_removed", _removed)
 
@@ -202,7 +205,7 @@ def test_removed_member_with_claim_gets_403_membership_inactive(
 def test_tombstone_checked_even_with_door_flag_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The tombstone is app-side truth, not an Ops-Centent decision: with the
+    """The tombstone is app-side truth, not an Ops-Center decision: with the
     entitlement door OFF (today's permissive behaviour), a removed member is
     still refused — the claim alone must never admit them."""
     tombstone(monkeypatch, {("fictional-removed-102", WS_A)})
@@ -345,7 +348,7 @@ def test_membership_read_error_fails_closed(monkeypatch: pytest.MonkeyPatch) -> 
     """A database error on the tombstone read must never become an admission:
     the exception propagates, the request is refused, the route never runs."""
 
-    async def _boom(uc_uid: str, workspace_id: UUID) -> bool:
+    async def _boom(keys: tuple[str, ...], workspace_id: UUID) -> bool:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="membership lookup unavailable",
@@ -360,23 +363,116 @@ def test_membership_read_error_fails_closed(monkeypatch: pytest.MonkeyPatch) -> 
     assert reached == {}
 
 
-def test_service_token_with_claim_keeps_managed_path(
+SERVICE_CLAIMS: dict[str, Any] = {
+    # The Keycloak client-credentials shape: client_id and the reserved name.
+    "sub": "9a6f0000-0000-4000-8000-000000000111",
+    "preferred_username": "service-account-fictional-m2m-client",
+    "azp": "fictional-m2m-client",
+    "client_id": "fictional-m2m-client",
+    "workspace_id": str(WS_A),
+    "scope": "openid",
+}
+
+
+def test_service_account_with_a_tombstone_is_unchanged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Service accounts and PATs are unchanged: a service token with a
-    workspace claim keeps today's managed-path admission (the tombstone lookup
-    runs and answers 'not removed' — as in production, where a service
-    account's sub can hold no membership row)."""
-    tombstone(monkeypatch, set())
-    claims = {
-        "sub": "service-account-fictional-m2m",
-        "client_id": "fictional-m2m-client",
-        "workspace_id": str(WS_A),
-        "scope": "openid",
-    }
-    resp, reached = _dispatch(claims)
+    """Service accounts are unchanged: even when a row for its sub was removed
+    in the app, a client-credentials token keeps the managed-path admission it
+    has on main."""
+    tombstone(monkeypatch, {(SERVICE_CLAIMS["sub"], WS_A)})
+    resp, reached = _dispatch(SERVICE_CLAIMS)
     assert resp.status_code == 200
     assert reached["ctx"].workspace_id == WS_A
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        # No uc_uid claim: the sub is the person's only key.
+        {"preferred_username": "fictional.person"},
+        # A person's token a service exchanged on their behalf: service azp.
+        {"uc_uid": "fictional-person", "azp": "unicorn-brigade"},
+        # A client_id mapped onto a login client's tokens.
+        {"uc_uid": "fictional-person", "client_id": "web", "preferred_username": "ann"},
+        # A person who picked the reserved username prefix.
+        {"uc_uid": "fictional-person", "preferred_username": "service-account-ann"},
+    ],
+)
+def test_a_person_never_passes_for_a_service_account(
+    monkeypatch: pytest.MonkeyPatch, claims: dict[str, Any]
+) -> None:
+    """The service-account exemption must not be reachable by a person: each of
+    these tokens is a person's and the removal stops it."""
+    tombstone(monkeypatch, {("fictional-person-sub", WS_A)})
+    resp, reached = _dispatch(
+        {
+            "sub": "fictional-person-sub",
+            "workspace_id": str(WS_A),
+            "scope": "openid taxplan:advisor",
+            **claims,
+        }
+    )
+    assert resp.status_code == 403
+    assert reached == {}
+    assert json.loads(resp.body.decode())["detail"] == INACTIVE
+
+
+# --- every key a row can be stored under ----------------------------------------
+
+
+@pytest.mark.parametrize("stored_under", ["fictional-legacy-sub", "fictional-current-uid"])
+def test_tombstone_under_either_key_refuses(
+    monkeypatch: pytest.MonkeyPatch, stored_under: str
+) -> None:
+    """sub and uc_uid differ (the production shape): a tombstone stored under
+    either of them refuses."""
+    tombstone(monkeypatch, {(stored_under, WS_A)})
+    resp, reached = _dispatch(
+        {
+            "sub": "fictional-legacy-sub",
+            "uc_uid": "fictional-current-uid",
+            "workspace_id": str(WS_A),
+            "scope": "openid taxplan:advisor",
+        }
+    )
+    assert resp.status_code == 403
+    assert reached == {}
+
+
+def test_subject_keys() -> None:
+    assert subject_keys({"uc_uid": "u", "sub": "s"}) == ("u", "s")
+    assert subject_keys({"uc_uid": "same", "sub": "same"}) == ("same",)
+    assert subject_keys({"sub": "s"}) == ("s",)
+    # An email is not a key; nothing identifying, no lookup.
+    assert subject_keys({"email": "a@example.com"}) == ()
+    assert subject_keys(SERVICE_CLAIMS) == ()
+
+
+NOW = datetime(2026, 11, 28, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("rows", "removed"),
+    [
+        ({}, False),  # no row: managed access
+        ({"u": None}, False),  # active
+        ({"u": NOW}, True),  # removed
+        ({"s": NOW}, True),  # removed under the other key
+        ({"u": NOW, "s": NOW}, True),
+        ({"u": None, "s": NOW}, False),  # old row removed, current row active
+        ({"u": NOW, "s": None}, False),
+    ],
+)
+def test_removed_means_a_tombstone_and_no_active_row_under_any_key(
+    monkeypatch: pytest.MonkeyPatch, rows: dict[str, datetime | None], removed: bool
+) -> None:
+    async def states(keys: Any, workspace_ids: Any) -> dict[UUID, dict[str, Any]]:
+        assert tuple(keys) == ("u", "s")
+        return {WS_A: rows} if rows else {}
+
+    monkeypatch.setattr(workspaces, "membership_states", states)
+    assert asyncio.run(workspaces.membership_is_removed(("u", "s"), WS_A)) is removed
 
 
 # --- no per-request cache: a removal is seen on the very next request ----------
@@ -385,19 +481,16 @@ def test_service_token_with_claim_keeps_managed_path(
 def test_no_cache_keeps_a_removed_member_out(
     monkeypatch: pytest.MonkeyPatch, ops_center: list[httpx.Request]
 ) -> None:
-    """No auth-side cache may keep a removed member in: the first request is
-    admitted (active row) and CACHED nothing; the owner removes the member;
-    the very next request with the SAME bearer is refused. The only auth-side
-    cache is the door's 60-second Ops-Center allow-cache (the removal takes
-    effect within that same 60 s, the instant the door stops covering the
-    caller), and the tombstone lookup itself answers every request fresh — the
-    second request must re-answer the lookup (no memoized 'active' result)."""
-    calls: list[tuple[str, UUID]] = []
+    """No cache keeps a removed member in: the first request is admitted, the
+    owner removes the member, and the very next request with the SAME bearer is
+    refused (0 s). The lookup answers every request fresh, and the door's
+    60-second Ops-Center allow-cache has no say in it."""
+    calls: list[tuple[tuple[str, ...], UUID]] = []
 
     def install(removed: set[tuple[str, UUID]]) -> None:
-        async def _removed(uc_uid: str, workspace_id: UUID) -> bool:
-            calls.append((uc_uid, workspace_id))
-            return (uc_uid, workspace_id) in removed
+        async def _removed(keys: tuple[str, ...], workspace_id: UUID) -> bool:
+            calls.append((keys, workspace_id))
+            return any((key, workspace_id) in removed for key in keys)
 
         monkeypatch.setattr(authmod, "membership_is_removed", _removed)
 
@@ -411,10 +504,9 @@ def test_no_cache_keeps_a_removed_member_out(
     assert refused.status_code == 403
     # The lookup ran on BOTH requests: nothing was memoized away.
     assert calls == [
-        ("fictional-cache-110", WS_A),
-        ("fictional-cache-110", WS_A),
+        (("fictional-cache-110",), WS_A),
+        (("fictional-cache-110",), WS_A),
     ]
-    # And the door's own allow-cache was not what kept the caller in: the
-    # second request is refused despite the first request's positive answer
-    # still being inside the door's 60-second window.
-    assert len(ops_center) >= 1
+    # The door's allow-cache answered the second request (one Ops-Center call
+    # for two requests) and could not keep the removed caller in.
+    assert len(ops_center) == 1

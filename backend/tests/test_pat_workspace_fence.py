@@ -83,8 +83,8 @@ def pat_dispatch(monkeypatch: pytest.MonkeyPatch):
         async def _member(uc_uid: str, workspace_id: UUID) -> bool:
             return uc_uid == OWNER and workspace_id in member_of
 
-        async def _removed(uc_uid: str, workspace_id: UUID) -> bool:
-            return False
+        async def _removed(keys: tuple[str, ...], workspace_id: UUID) -> bool:
+            raise AssertionError("a PAT is fenced by is_workspace_member, not a second read")
 
         monkeypatch.setattr(authmod, "find_active_pat_by_token", _find)
         monkeypatch.setattr(authmod, "_touch_pat_last_used", _touch)
@@ -213,6 +213,11 @@ def test_human_session_selecting_b_is_unchanged(
         "scope": "taxplan:advisor",
     }
     pat_dispatch(_pat((WS_A,)))
+
+    async def _not_removed(keys: tuple[str, ...], workspace_id: UUID) -> bool:
+        return False
+
+    monkeypatch.setattr(authmod, "membership_is_removed", _not_removed)
     mw = authmod.JWTAuthMiddleware(
         app=lambda *a, **k: None, settings=_settings(), verifier=_HumanVerifier(claims)
     )

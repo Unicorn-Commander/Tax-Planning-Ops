@@ -23,7 +23,12 @@ from app.security.pat import (
     looks_like_pat,
     touch_last_used,
 )
-from app.services.workspaces import is_workspace_member, membership_is_removed, workspace_org
+from app.services.workspaces import (
+    is_workspace_member,
+    membership_is_removed,
+    subject_keys,
+    workspace_org,
+)
 
 logger = logging.getLogger("tax_planning_ops.entitlement")
 
@@ -402,30 +407,22 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail="workspace selector is not authorized for this token",
                     )
-            # TPO-REMOVE-1: the claim success path above admits on the token's
-            # workspace_id claim + the Ops-Center door alone and never read
-            # workspace_membership. An app-side removal is a SOFT delete
-            # (deleted_at set, the row kept), so a removed member kept full
-            # read/write on a token that still carries the claim. The tombstone
-            # now beats the claim on every path that admits on a selected
-            # workspace (REST and the MCP door, which re-authenticates here):
-            # a (workspace, user) row with deleted_at set -> 403. A user with NO
-            # row at all is not "removed" — managed access stays
-            # Ops-Center-owned — and an active row is unchanged. The lookup is
-            # keyed on user_uc_uid, the single key every membership writer
-            # stores (uc_uid or sub; no email key exists in the table). It is
-            # NOT cached — a removal takes effect on the next request, the same
-            # instant the door's own 60-second allow-cache stops covering the
-            # caller. ANY error here propagates and the request is refused
-            # (fail closed: a failed lookup must never become an admission).
-            # A token with neither uc_uid nor sub has no row to read and is
-            # skipped, keeping the managed path for such tokens unchanged.
-            if (uc_uid or claims.get("sub")) and await membership_is_removed(
-                uc_uid, workspace_id
+            # TPO-REMOVE-1: an app-side removal beats the token's claim. The
+            # claim path above admits on the claim and the door alone, and a
+            # removal is a SOFT delete, so the tombstone is read here, on the
+            # RESOLVED workspace, for REST and the MCP door alike (the door's
+            # loopback call re-authenticates here). No row at all keeps the
+            # claim admission; see removed_workspace_ids for the rule and
+            # subject_keys for who is looked up. The read is never cached: a
+            # removal takes effect on the next request (0 s; the door's 60 s
+            # allow-cache is not involved). Any error propagates and refuses
+            # the request. A PAT is skipped: its fence above already required
+            # an active row.
+            if pat_scope is None and await membership_is_removed(
+                subject_keys(claims), workspace_id
             ):
                 logger.warning(
-                    "membership_inactive: removed member admitted-by-claim refused "
-                    "workspace=%s uc_uid=%s",
+                    "membership_inactive: removed member refused workspace=%s uc_uid=%s",
                     workspace_id,
                     uc_uid,
                 )

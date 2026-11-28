@@ -84,7 +84,7 @@ def not_removed(monkeypatch: pytest.MonkeyPatch) -> None:
     """No database here: the claim-path tombstone lookup (TPO-REMOVE-1)
     answers 'not removed' for every principal these tests build."""
 
-    async def _removed(uc_uid: str, workspace_id: UUID) -> bool:
+    async def _removed(keys: tuple[str, ...], workspace_id: UUID) -> bool:
         return False
 
     monkeypatch.setattr(authmod, "membership_is_removed", _removed)

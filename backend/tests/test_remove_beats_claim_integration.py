@@ -467,3 +467,69 @@ async def test_membership_read_error_fails_closed(make_client: Any, admin_conn: 
     after = client.get("/api/v1/clients", headers=_auth(token))
     assert after.status_code == 200
     assert "Fictional Outage Client" not in after.text
+
+
+@pytest.mark.parametrize("stored_under", ["sub", "uc_uid"])
+async def test_removal_under_any_key_the_token_carries(
+    make_client: Any, admin_conn: Any, stored_under: str
+) -> None:
+    """The production shape: sub (a Keycloak id) and uc_uid differ. The owner
+    added and removed the person under ONE of them; the token carries both and
+    is refused. Added back under the OTHER key, they are in again: the old
+    tombstone stays, the active row wins."""
+    owner_sub = f"fictional-owner-{uuid4()}"
+    keys = {"sub": str(uuid4()), "uc_uid": f"fictional-uid-{uuid4()}"}
+    other = keys["uc_uid" if stored_under == "sub" else "sub"]
+    firm_ws = uuid4()
+    await _seed_firm(admin_conn, owner_sub, firm_ws)
+    owner = _auth(_sign(owner_sub, workspace_id=str(firm_ws)))
+    member = _auth(_sign(keys["sub"], uc_uid=keys["uc_uid"], workspace_id=str(firm_ws)))
+    members = f"/api/v1/workspaces/{firm_ws}/members"
+    client = make_client()
+
+    assert client.post(members, headers=owner, json={"uc_uid": keys[stored_under]}).status_code == 201
+    assert client.get("/api/v1/clients", headers=member).status_code == 200
+    assert client.delete(f"{members}/{keys[stored_under]}", headers=owner).status_code == 200
+    refused = client.get("/api/v1/clients", headers=member)
+    assert refused.status_code == 403
+    assert refused.json()["detail"].startswith(INACTIVE)
+    assert client.post(members, headers=owner, json={"uc_uid": other}).status_code == 201
+    assert await _tombstone(admin_conn, keys[stored_under], firm_ws) is True
+    assert client.get("/api/v1/clients", headers=member).status_code == 200
+
+
+async def test_lookups_name_the_user_and_never_lean_on_rls(
+    monkeypatch: pytest.MonkeyPatch, admin_conn: Any
+) -> None:
+    """With a session that BYPASSES row security (the owner role), one person's
+    row must not answer for another: not a removal, not an active row, not a
+    membership."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    from app.services import workspaces
+
+    owner_sub, removed, stranger = (f"fictional-{n}-{uuid4()}" for n in ("owner", "out", "none"))
+    firm_ws = uuid4()
+    await _seed_firm(admin_conn, owner_sub, firm_ws)
+    await admin_conn.execute(
+        "INSERT INTO workspace_membership "
+        "(id, user_uc_uid, workspace_id, workspace_name, role, deleted_at) "
+        "VALUES (gen_random_uuid(), $1, $2, $3, 'member', now())",
+        removed,
+        str(firm_ws),
+        FIRM_NAME,
+    )
+    engine = create_async_engine(
+        _owner_dsn().replace("postgresql://", "postgresql+asyncpg://", 1), poolclass=NullPool
+    )
+    monkeypatch.setattr(workspaces, "async_session_maker", async_sessionmaker(engine))
+    try:
+        assert await workspaces.membership_is_removed((removed,), firm_ws) is True
+        assert await workspaces.membership_is_removed((owner_sub,), firm_ws) is False
+        assert await workspaces.membership_is_removed((stranger,), firm_ws) is False
+        assert await workspaces.is_workspace_member(owner_sub, firm_ws) is True
+        assert await workspaces.is_workspace_member(removed, firm_ws) is False
+        assert await workspaces.is_workspace_member(stranger, firm_ws) is False
+    finally:
+        await engine.dispose()
