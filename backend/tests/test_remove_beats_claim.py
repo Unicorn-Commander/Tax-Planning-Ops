@@ -404,6 +404,10 @@ SERVICE_CLAIMS: dict[str, Any] = {
 }
 
 
+def _without(*names: str) -> dict[str, Any]:
+    return {key: value for key, value in SERVICE_CLAIMS.items() if key not in names}
+
+
 def test_service_account_with_a_tombstone_is_unchanged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -411,9 +415,16 @@ def test_service_account_with_a_tombstone_is_unchanged(
     in the app, a client-credentials token keeps the managed-path admission it
     has on main."""
     tombstone(monkeypatch, {(SERVICE_CLAIMS["sub"], WS_A)})
-    resp, reached = _dispatch(SERVICE_CLAIMS)
-    assert resp.status_code == 200
-    assert reached["ctx"].workspace_id == WS_A
+    for claims in (
+        SERVICE_CLAIMS,
+        # Keycloak before version 22 names the claim clientId.
+        {**_without("client_id"), "clientId": "fictional-m2m-client"},
+        # Keycloak lower-cases usernames; a client id may have capitals.
+        {**SERVICE_CLAIMS, "client_id": "Fictional-M2M-Client"},
+    ):
+        resp, reached = _dispatch(claims)
+        assert resp.status_code == 200, claims
+        assert reached["ctx"].workspace_id == WS_A
 
 
 @pytest.mark.parametrize(
@@ -427,6 +438,25 @@ def test_service_account_with_a_tombstone_is_unchanged(
         {"uc_uid": "fictional-person", "client_id": "web", "preferred_username": "ann"},
         # A person who picked the reserved username prefix.
         {"uc_uid": "fictional-person", "preferred_username": "service-account-ann"},
+        {"azp": "ann", "preferred_username": "service-account-ann"},
+        # A client id and no username at all (the verifier does not require
+        # one), with and without the person's uc_uid, under either claim name.
+        {"uc_uid": "fictional-person", "client_id": "web"},
+        {"uc_uid": "fictional-person", "clientId": "web"},
+        {"client_id": "web"},
+        {"clientId": "web", "preferred_username": ""},
+        # The reserved prefix, but not this token's client.
+        {"client_id": "web", "preferred_username": "service-account-ann"},
+        {"client_id": "web", "preferred_username": "service-account-web2"},
+        {"client_id": "web", "preferred_username": "service-account-"},
+        {"client_id": "web", "clientId": "ann", "preferred_username": "service-account-ann"},
+        {"client_id": "web", "clientId": "ann", "preferred_username": "service-account-web"},
+        # The exact service shape beside a person's uc_uid.
+        {
+            "uc_uid": "fictional-person",
+            "client_id": "web",
+            "preferred_username": "service-account-web",
+        },
     ],
 )
 def test_a_person_never_passes_for_a_service_account(
@@ -446,6 +476,27 @@ def test_a_person_never_passes_for_a_service_account(
     assert resp.status_code == 403
     assert reached == {}
     assert json.loads(resp.body.decode())["detail"] == INACTIVE
+
+
+@pytest.mark.parametrize("extra", [{}, {"client_id": "web"}, {"sub": "", "uc_uid": ""}])
+@pytest.mark.parametrize("path", ["/api/v1/clients", "/api/v1/me"])
+def test_a_person_with_no_subject_is_refused(
+    monkeypatch: pytest.MonkeyPatch, extra: dict[str, Any], path: str
+) -> None:
+    """Neither uc_uid nor sub: there is nothing to look a removal up under, and
+    that refuses the request instead of skipping the check. The lookup itself is
+    the real one: it must not be reached (there is no database here)."""
+    monkeypatch.setattr(authmod.JWTAuthMiddleware, "_entitled_org", _any_org)
+    resp, reached = _dispatch(
+        {"workspace_id": str(WS_A), "scope": "openid taxplan:advisor", **extra}, path=path
+    )
+    assert resp.status_code == 403
+    assert reached == {}
+    assert json.loads(resp.body.decode())["detail"] == "the token carries no subject"
+
+
+async def _any_org(*args: Any) -> UUID:
+    return UUID(ORG_A)
 
 
 # --- every key a row can be stored under ----------------------------------------
@@ -474,9 +525,12 @@ def test_subject_keys() -> None:
     assert subject_keys({"uc_uid": "u", "sub": "s"}) == ("u", "s")
     assert subject_keys({"uc_uid": "same", "sub": "same"}) == ("same",)
     assert subject_keys({"sub": "s"}) == ("s",)
-    # An email is not a key; nothing identifying, no lookup.
-    assert subject_keys({"email": "a@example.com"}) == ()
+    # Only a service account has no keys; a person with none is refused. An email
+    # is not a key.
     assert subject_keys(SERVICE_CLAIMS) == ()
+    for claims in ({}, {"email": "a@example.com"}, {"client_id": "web"}, {"uc_uid": "", "sub": ""}):
+        with pytest.raises(workspaces.NoSubjectError):
+            subject_keys(claims)
 
 
 NOW = datetime(2026, 11, 28, tzinfo=UTC)

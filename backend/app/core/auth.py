@@ -25,7 +25,10 @@ from app.security.pat import (
     touch_last_used,
 )
 from app.services.workspaces import (
+    SERVICE_ACCOUNT_USERNAME_PREFIX,
+    NoSubjectError,
     active_workspace_ids,
+    claimed_client_ids,
     is_workspace_member,
     membership_is_removed,
     removed_workspace_ids,
@@ -174,6 +177,17 @@ def _target_workspace(claims: dict[str, Any], header_ws: str | None) -> UUID | N
     return derive_self_serve_workspace(claims)
 
 
+def _person_keys(claims: dict[str, Any]) -> tuple[str, ...]:
+    """``subject_keys`` for the removal check; a token with no subject is
+    refused here rather than checked against nothing (TPO-REMOVE-1)."""
+    try:
+        return subject_keys(claims)
+    except NoSubjectError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)
+        ) from exc
+
+
 async def _touch_pat_last_used(pat_id: UUID) -> None:
     """Best-effort last_used_at bump in its own committed session. Fire-and-
     forget: any failure is swallowed so auth is never blocked on telemetry."""
@@ -257,7 +271,7 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
         _, claimed = _claim_workspace_ids(claims)
         members = await active_workspace_ids(uc_uid)
         candidates = list(dict.fromkeys([*sorted(claimed, key=str), *members]))
-        removed = await removed_workspace_ids(subject_keys(claims), candidates)
+        removed = await removed_workspace_ids(_person_keys(claims), candidates)
         kept = [ws for ws in candidates if ws not in removed]
         if not kept:
             raise HTTPException(
@@ -398,7 +412,7 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
                 and target is not None
                 and pat_scope is None
                 and _lists_own_workspaces(request)
-                and await membership_is_removed(subject_keys(claims), target)
+                and await membership_is_removed(_person_keys(claims), target)
             ):
                 target = await self._other_workspace(claims, uc_uid, user_bearer)
                 header_ws = str(target)
@@ -465,7 +479,7 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
             # the request. A PAT is skipped: its fence above already required
             # an active row.
             membership_removed = pat_scope is None and await membership_is_removed(
-                subject_keys(claims), workspace_id
+                _person_keys(claims), workspace_id
             )
             if membership_removed and not _may_be_invitation_accept(request):
                 logger.warning(
@@ -571,9 +585,9 @@ def caller_is_user_principal(claims: dict[str, Any], settings: Settings) -> bool
     if not claims.get("uc_uid"):
         return False
     preferred = claims.get("preferred_username")
-    if isinstance(preferred, str) and preferred.startswith("service-account-"):
+    if isinstance(preferred, str) and preferred.startswith(SERVICE_ACCOUNT_USERNAME_PREFIX):
         return False
-    if claims.get("client_id") or claims.get("clientId"):
+    if claimed_client_ids(claims):
         return False
     return claims.get("azp") not in service_azp_client_ids(settings)
 

@@ -59,16 +59,41 @@ async def is_workspace_member(uc_uid: str, workspace_id: uuid.UUID) -> bool:
         return found is not None
 
 
+SERVICE_ACCOUNT_USERNAME_PREFIX = "service-account-"
+
+
+class NoSubjectError(PermissionError):
+    """A person's token that carries neither a ``uc_uid`` nor a ``sub``: the
+    removal check has nothing to look up, so it must refuse."""
+
+
+def claimed_client_ids(claims: dict[str, Any]) -> set[str]:
+    """The client ids a token carries as ``client_id`` / ``clientId`` (Keycloak's
+    name before version 22), lower-cased. ``azp`` is not one: every person's
+    token carries the login client there. The one reader of these claims."""
+    values = (claims.get("client_id"), claims.get("clientId"))
+    return {str(value).lower() for value in values if value}
+
+
 def is_service_account(claims: dict[str, Any]) -> bool:
-    """True only for a client-credentials token: Keycloak stamps ``client_id``
-    (``clientId`` before version 22) on those, and their username is
-    ``service-account-<client>``. Deliberately narrower than "not a user
-    principal": a person's token without a ``uc_uid``, or one a service
-    exchanged on a person's behalf (a service ``azp``), is still a person."""
-    if not (claims.get("client_id") or claims.get("clientId")):
+    """True ONLY for a client-credentials token: the username is exactly
+    ``service-account-<the token's client id>`` (Keycloak lower-cases it) and
+    there is no ``uc_uid``. Anything else is a person, whatever else it carries:
+    a token with a client id and no username (the verifier does not require
+    one), a person's token without a ``uc_uid``, one a service exchanged on a
+    person's behalf (a service ``azp``), or one naming two client ids.
+
+    This is the removal check's question, where taking a machine for a person is
+    the safe mistake. ``app.core.auth.caller_is_user_principal`` asks the
+    opposite one (is this surely an end user?), where taking a person for a
+    machine is, so it refuses on any machine sign and is not this test negated."""
+    if claims.get("uc_uid"):
         return False
-    username = claims.get("preferred_username")
-    return not username or str(username).startswith("service-account-")
+    client_ids = claimed_client_ids(claims)
+    if len(client_ids) != 1:
+        return False
+    username = str(claims.get("preferred_username") or "").lower()
+    return username == SERVICE_ACCOUNT_USERNAME_PREFIX + client_ids.pop()
 
 
 def subject_keys(claims: dict[str, Any]) -> tuple[str, ...]:
@@ -77,14 +102,19 @@ def subject_keys(claims: dict[str, Any]) -> tuple[str, ...]:
     ``current_uc_uid()`` (``uc_uid or sub`` of the request that wrote the row)
     and an owner may add a subject by either, so one person can own rows under
     both. An email is never a key. A PAT's claims carry its owner as both. Empty
-    for a service account: an app-side removal does not change its access.
+    ONLY for a service account: an app-side removal does not change its access.
+    A person with neither key raises ``NoSubjectError``: no key must never read
+    as "nothing to check".
 
     Known limit: a row stored under ``uc_uid`` is invisible to a token that
     carries no ``uc_uid`` at all (the two cannot be linked from the token)."""
     if is_service_account(claims):
         return ()
     values = (claims.get("uc_uid"), claims.get("sub"))
-    return tuple(dict.fromkeys(str(value) for value in values if value))
+    keys = tuple(dict.fromkeys(str(value) for value in values if value))
+    if not keys:
+        raise NoSubjectError("the token carries no subject")
+    return keys
 
 
 async def membership_states(
