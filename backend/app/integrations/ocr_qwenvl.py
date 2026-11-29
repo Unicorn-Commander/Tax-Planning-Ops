@@ -131,7 +131,19 @@ async def _ocr_service_text(
                     files={"file": ("page.png", png, "image/png")},
                 )
                 resp.raise_for_status()
-                chunks.append(str(resp.json().get("text", "")))
+                # R3-3: validate the response shape. A malformed body (not an
+                # object, or a non-string "text") is a page failure with a
+                # reason — never a 500 — and the reason never carries document
+                # content (only the offending type).
+                payload = resp.json()
+                if not isinstance(payload, dict):
+                    raise ValueError(
+                        f"expected a JSON object, got {type(payload).__name__}"
+                    )
+                text = payload.get("text", "")
+                if not isinstance(text, str):
+                    raise ValueError("'text' is not a string")
+                chunks.append(text)
             except (httpx.HTTPError, ValueError) as exc:
                 logger.warning("ocr service page %d failed: %s", i, exc)
                 page_errors.append(i)
@@ -226,9 +238,11 @@ async def extract_1040(pdf_bytes: bytes, settings: Settings) -> dict[str, Any] |
             "fields": [],
             **({"page_errors": page_errors} if page_errors else {}),
         }
-    # R3-5: if the VLM fallback succeeded (extractor contains "vlm"), clear
-    # page_errors — the successful extraction supersedes the failed OCR pages.
-    if "vlm" in extractor:
+    # R3-5: if the VLM fallback transcribed the page(s) after the OCR service
+    # failed them, the successful extraction supersedes those page failures —
+    # the status is then complete. Keep page_errors only when no tier read the
+    # page (handled above: the no-fields branch returns the page_errors).
+    if extractor.startswith("vlm("):
         page_errors = []
     elif page_errors:
         logger.warning(
