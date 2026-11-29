@@ -3,7 +3,9 @@ refuse an oversize body with 413 BEFORE multipart parsing and BEFORE the
 tenant database dependency, and must accept a 1 MB PDF with 201.
 
 The 413 is answered by a pure ASGI middleware (app.middleware.upload_cap),
-added INSIDE the CORS middleware, scoped to the upload route and method only:
+nested CORS -> JWTAuth -> UploadCap -> routes (R5-2: an unauthenticated
+caller gets 401 with ZERO body bytes read; the gate only buffers for callers
+that already passed auth), scoped to the upload route and method only:
 
   * a negative / non-numeric / conflicting-duplicate Content-Length is a 400
     with the route's JSON error shape (R5-1);
@@ -83,8 +85,17 @@ def _instrument(monkeypatch: pytest.MonkeyPatch, probes: _Probes) -> None:
                     dependant.use_cache = False
 
 
-def _scope(extra_headers: list[tuple[bytes, bytes]]) -> dict[str, Any]:
+def _scope(
+    extra_headers: list[tuple[bytes, bytes]],
+    *,
+    authenticated: bool = True,
+) -> dict[str, Any]:
     path = upload_path()
+    headers: list[tuple[bytes, bytes]] = []
+    if authenticated:
+        headers.append((b"authorization", b"Bearer fictional-mcp-bearer"))
+        headers.append((b"x-workspace-id", WS.encode("latin-1")))
+    headers.extend(extra_headers)
     return {
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.3"},
@@ -95,11 +106,7 @@ def _scope(extra_headers: list[tuple[bytes, bytes]]) -> dict[str, Any]:
         "raw_path": path.encode("latin-1"),
         "query_string": b"",
         "root_path": "",
-        "headers": [
-            (b"authorization", b"Bearer fictional-mcp-bearer"),
-            (b"x-workspace-id", WS.encode("latin-1")),
-            *extra_headers,
-        ],
+        "headers": headers,
         "client": ("127.0.0.1", 54321),
         "server": ("127.0.0.1", 8000),
     }
@@ -382,6 +389,76 @@ def test_conflicting_content_length_headers_rejected_400(
     status, body = asyncio.run(go())
     assert status == 400, body
     assert b"invalid Content-Length" in body
+    assert probes.db_dep_calls == 0
+
+
+def test_unauthenticated_chunked_upload_401_reads_no_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5-2: order is CORS -> JWTAuth -> UploadCap. Without a token a large
+    chunked body gets 401 and the cap middleware runs ZERO times: no body byte
+    is read by us, so an anonymous caller cannot make the server buffer 25 MB
+    per connection."""
+    from app.middleware.upload_cap import UploadCapMiddleware
+
+    probes = _Probes()
+    app = _raw_gated_app(monkeypatch, probes)
+
+    cap_calls = 0
+    real_call = UploadCapMiddleware.__call__
+
+    async def counting_call(self: UploadCapMiddleware, *args: Any, **kwargs: Any) -> Any:
+        nonlocal cap_calls
+        cap_calls += 1
+        return await real_call(self, *args, **kwargs)
+
+    monkeypatch.setattr(UploadCapMiddleware, "__call__", counting_call)
+
+    async def go() -> tuple[int, bytes, int]:
+        scope = _scope([], authenticated=False)
+        return await _stream_body(app, scope, ALLOWED + 1024 * 1024)
+
+    status, body, offered = asyncio.run(go())
+    assert status == 401, body
+    assert cap_calls == 0, "the cap middleware ran for an unauthenticated request"
+    assert offered == 0, f"{offered} body bytes read for an unauthenticated request"
+    assert probes.db_dep_calls == 0
+
+
+def test_authenticated_oversize_413_keeps_cors_and_zero_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5-2: valid token + oversize declared body -> 413 with the CORS header
+    present, zero multipart parses and zero tenant-db calls."""
+    monkeypatch.setenv("CORS_ORIGINS", '["http://localhost:3000"]')
+    probes = _Probes()
+    app = _raw_gated_app(monkeypatch, probes)
+
+    async def go() -> tuple[int, dict[bytes, bytes]]:
+        scope = _scope(
+            [
+                (b"content-length", str(30 * 1024 * 1024).encode("latin-1")),
+                (b"origin", b"http://localhost:3000"),
+            ]
+        )
+
+        async def receive() -> Message:
+            return {"type": "http.request", "body": SMALL_BODY, "more_body": False}
+
+        events: list[Message] = []
+
+        async def send(message: Message) -> None:
+            events.append(message)
+
+        await app(scope, receive, send)
+        start = next((e for e in events if e["type"] == "http.response.start"), None)
+        headers = dict(start["headers"]) if start else {}
+        return (start["status"] if start else 0), headers
+
+    status, headers = asyncio.run(go())
+    assert status == 413
+    assert headers.get(b"access-control-allow-origin") == b"http://localhost:3000"
+    assert probes.multipart_parses == 0
     assert probes.db_dep_calls == 0
 
 

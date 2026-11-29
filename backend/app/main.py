@@ -66,13 +66,15 @@ def create_app() -> FastAPI:
     )
     # Middleware nesting (outermost -> innermost) is the REVERSE of the
     # add_middleware call order (first added runs innermost):
-    #   MCPPathCORSMiddleware -> CORSMiddleware -> UploadCapMiddleware
-    #     -> JWTAuthMiddleware -> routes
-    # The 413 upload gate (TPO-UP-1) therefore runs BEFORE auth reads a
-    # database, but INSIDE the CORS middleware so a refused upload still
-    # carries the Access-Control-* headers a browser needs to read the 413.
-    app.add_middleware(JWTAuthMiddleware, settings=settings)
+    #   MCPPathCORSMiddleware -> CORSMiddleware -> JWTAuthMiddleware
+    #     -> UploadCapMiddleware -> routes
+    # The 413 upload gate (TPO-UP-1, R5-2) runs AFTER JWT auth — an
+    # unauthenticated caller must not make the server buffer a body (401 with
+    # zero body bytes read) — but BEFORE the route parses multipart or opens a
+    # tenant database, and INSIDE the CORS middleware so a refused upload
+    # still carries the Access-Control-* headers a browser needs to read it.
     app.add_middleware(UploadCapMiddleware, cap=settings.MAX_UPLOAD_BYTES)
+    app.add_middleware(JWTAuthMiddleware, settings=settings)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.CORS_ORIGINS,

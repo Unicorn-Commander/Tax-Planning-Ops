@@ -1,9 +1,12 @@
 """ASGI middleware that refuses oversized return uploads before anything else.
 
 TPO-UP-1 (R3/R4/R5): the 413 must come BEFORE multipart parsing and before the
-tenant database dependency, INSIDE the CORS middleware (a refused upload still
-carries the Access-Control-* headers). It is therefore a pure ASGI middleware
-(no BaseHTTPMiddleware) scoped to the one upload route and method:
+tenant database dependency — but AFTER JWT auth (R5-2: an unauthenticated
+caller must not be able to make the server buffer a body) and INSIDE the CORS
+middleware (a refused upload still carries the Access-Control-* headers). It
+is therefore a pure ASGI middleware (no BaseHTTPMiddleware) nested
+CORS -> JWTAuth -> UploadCap -> routes, scoped to the one upload route and
+method:
 
   * a Content-Length header that is negative, non-numeric or duplicated with
     different values is a 400 (same JSON error shape as the route);
@@ -18,8 +21,10 @@ carries the Access-Control-* headers). It is therefore a pure ASGI middleware
 
 Exactly one response is ever produced (never a second ``http.response.start``),
 and an exception or client disconnect while reading the body is answered here
-(400, dropped if the client is gone) instead of surfacing as a 500. The 413/400
-bodies are the same JSON shape the route itself raises.
+(400, dropped if the client is gone) instead of surfacing as a 500 — the gate
+sits inside JWTAuth's BaseHTTPMiddleware, which turns "app returned with no
+response" into a 500. The 413/400 bodies are the same JSON shape the route
+itself raises.
 """
 from __future__ import annotations
 
@@ -152,12 +157,19 @@ class UploadCapMiddleware:
             try:
                 message = await receive()
             except Exception:  # noqa: BLE001 - transport error / disconnect.
-                # Never surface a receive failure as a 500: the client is gone
-                # or the transport broke; there is nothing to answer.
+                # Never surface a receive failure as a 500 (and never return
+                # with no response: the gate sits inside JWTAuth's
+                # BaseHTTPMiddleware, which would turn that into a 500). The
+                # body could not be read: 400 framing failure, dropped if the
+                # client is already gone.
                 logger.debug("upload-cap stopped reading (receive error)")
+                await self._respond(400, _error_body("could not read request body"), send)
                 return
             if message["type"] == "http.disconnect":
-                return  # client went away mid-upload; nothing to answer.
+                # Client went away mid-upload: same treatment, the send is a
+                # no-op against a dead transport.
+                await self._respond(400, _error_body("could not read request body"), send)
+                return
             if message["type"] != "http.request":
                 continue
             body = message.get("body", b"")
