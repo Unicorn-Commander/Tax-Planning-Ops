@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -631,8 +632,7 @@ def test_the_skip_lands_only_where_the_door_allows(
     monkeypatch: pytest.MonkeyPatch, ops_center: list[httpx.Request]
 ) -> None:
     """Claimed B comes first but Ops-Center refuses its org; C (a membership) is
-    entitled. With every candidate refused the answer is the plan refusal, and
-    the number of candidates asked about is bounded."""
+    entitled. With every candidate refused the answer is the plan refusal."""
     org_c = "33333333-4444-4555-8666-777777777777"
     allowed = {org_c}
 
@@ -660,7 +660,264 @@ def test_the_skip_lands_only_where_the_door_allows(
     assert resp.status_code == 403
     assert reached == {}
     assert json.loads(resp.body.decode())["detail"] == REFUSED
-    assert len(asked) == 5
+    # Nobody is refused by a cap: each of the 40 was asked, once.
+    assert len(asked) == len(set(asked)) == 40
+
+
+LIST_PATHS = ["/api/v1/me", "/api/v1/workspaces"]
+REAL_CLIENT = httpx.AsyncClient  # before any fixture replaces it
+SIX = [UUID(int=n) for n in range(1, 7)]
+UNANSWERED = authmod.ENTITLEMENT_UNANSWERED_DETAIL
+
+
+class _Door:
+    """A scripted Ops-Center for the workspaces of ``SIX`` (each its own org):
+    yes, no, hang (no answer for 20 s), a failure, or (yes/no, after this many
+    seconds). Asked through the real ``tax_ops_org``."""
+
+    def __init__(self, script: dict[int, Any]) -> None:
+        self.script = script
+        self.asked: list[int] = []
+        self.in_flight = self.most_in_flight = self.cancelled = 0
+
+    async def answer(self, request: httpx.Request) -> httpx.Response:
+        org = request.url.params["org_id"]
+        number = UUID(org).int
+        self.asked.append(number)
+        self.in_flight += 1
+        self.most_in_flight = max(self.most_in_flight, self.in_flight)
+        try:
+            verdict = self.script.get(number, "no")
+            if isinstance(verdict, tuple):
+                await asyncio.sleep(verdict[1])
+                verdict = verdict[0]
+            else:
+                await asyncio.sleep(0)
+            if verdict == "hang":
+                await asyncio.sleep(20)
+            if isinstance(verdict, Exception):
+                raise verdict
+            if isinstance(verdict, httpx.Response):
+                return verdict
+            return httpx.Response(200, json=_body(verdict == "yes", org))
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        finally:
+            self.in_flight -= 1
+
+
+def _six(
+    monkeypatch: pytest.MonkeyPatch,
+    script: dict[int, Any],
+    *,
+    deadline: float | None = None,
+    member_of: list[UUID] = SIX,
+) -> tuple[_Door, dict[str, Any]]:
+    """A person removed from their default A, a member of six other workspaces."""
+    door = _Door(script)
+
+    async def _workspace_org(workspace_id: UUID) -> UUID:
+        return workspace_id
+
+    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = httpx.MockTransport(door.answer)
+        return REAL_CLIENT(*args, **kwargs)
+
+    monkeypatch.setattr(control_plane.httpx, "AsyncClient", factory)
+    monkeypatch.setattr(authmod, "workspace_org", _workspace_org)
+    if deadline is not None:
+        monkeypatch.setattr(authmod, "_OTHER_WORKSPACES_DEADLINE_SECONDS", deadline)
+    _others(monkeypatch, removed={WS_A}, member_of=member_of)
+    return door, claim_claims("fictional-six-115", WS_A)
+
+
+def _detail(resp: Response) -> str:
+    return str(json.loads(bytes(resp.body).decode())["detail"])
+
+
+@pytest.mark.parametrize("path", LIST_PATHS)
+def test_entitlement_on_the_sixth_of_six_is_found(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    door, claims = _six(monkeypatch, {6: "yes"})
+    resp, reached = _dispatch(claims, path=path)
+    assert resp.status_code == 200
+    assert reached["ctx"].workspace_id == SIX[5]
+    assert reached["ctx"].org_id == SIX[5]
+    # Each asked once: the yes is in the door's cache when the same path a
+    # header selection takes asks again.
+    assert sorted(door.asked) == [1, 2, 3, 4, 5, 6]
+    # A refusal is never cached: the next request asks the other five again.
+    resp, _ = _dispatch(claims, path=path)
+    assert resp.status_code == 200
+    assert sorted(door.asked) == [1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6]
+
+
+@pytest.mark.parametrize("path", LIST_PATHS)
+def test_403_only_when_every_candidate_was_answered_no(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    door, claims = _six(monkeypatch, {})
+    resp, reached = _dispatch(claims, path=path)
+    assert (resp.status_code, _detail(resp)) == (403, REFUSED)
+    assert reached == {}
+    assert sorted(door.asked) == [1, 2, 3, 4, 5, 6]
+
+
+@pytest.mark.parametrize("path", LIST_PATHS)
+@pytest.mark.parametrize("hung", [1, 6])
+def test_running_out_of_time_is_a_503_not_a_refusal(
+    monkeypatch: pytest.MonkeyPatch, path: str, hung: int
+) -> None:
+    door, claims = _six(monkeypatch, {hung: "hang"}, deadline=0.5)
+    started = time.monotonic()
+    resp, reached = _dispatch(claims, path=path)
+    assert time.monotonic() - started < 3
+    assert (resp.status_code, _detail(resp)) == (503, UNANSWERED)
+    assert reached == {}
+    # The question nobody waits for any more was called off.
+    assert (door.cancelled, door.in_flight) == (1, 0)
+
+
+def test_the_deadline_covers_all_candidates_together_not_each(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Forty slow candidates of 0.3 s, four at a time, is 3 s of questions: a
+    0.4 s total stops them, and the ones never asked are not a no."""
+    many = [UUID(int=n) for n in range(1, 41)]
+    door, claims = _six(
+        monkeypatch, dict.fromkeys(range(1, 41), ("no", 0.3)), deadline=0.4, member_of=many
+    )
+    started = time.monotonic()
+    resp, reached = _dispatch(claims, path="/api/v1/me")
+    assert time.monotonic() - started < 2
+    assert (resp.status_code, _detail(resp)) == (503, UNANSWERED)
+    assert reached == {}
+    assert len(door.asked) < 40
+    assert door.most_in_flight == authmod._OTHER_WORKSPACES_AT_A_TIME == 4
+
+
+def test_the_real_deadline_is_about_five_seconds() -> None:
+    assert 3 < authmod._OTHER_WORKSPACES_DEADLINE_SECONDS <= 6
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx.ReadTimeout("slow"),
+        httpx.ConnectError("down"),
+        httpx.Response(500),
+        httpx.Response(503),
+        httpx.Response(429),
+        httpx.Response(200, content=b"not json"),
+        httpx.Response(200, json={"authorized": "yes"}),
+        httpx.Response(200, json={"authorized": True, "org_id": None}),
+    ],
+)
+def test_a_failed_question_is_not_a_no(
+    monkeypatch: pytest.MonkeyPatch, failure: Any
+) -> None:
+    """Five answered no and one got no answer: not every candidate said no."""
+    _, claims = _six(monkeypatch, {3: failure})
+    resp, reached = _dispatch(claims, path="/api/v1/me")
+    assert (resp.status_code, _detail(resp)) == (503, UNANSWERED)
+    assert reached == {}
+    # A workspace named by the request keeps the door's plain refusal.
+    named, reached = _dispatch(
+        claims, path="/api/v1/me", headers={"X-Workspace-Id": str(SIX[2])}
+    )
+    assert (named.status_code, _detail(named)) == (403, REFUSED)
+    assert reached == {}
+
+
+@pytest.mark.parametrize("status_code", [401, 403, 404])
+def test_a_refusing_status_is_a_no(
+    monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    _, claims = _six(monkeypatch, {3: httpx.Response(status_code)})
+    resp, _ = _dispatch(claims, path="/api/v1/me")
+    assert (resp.status_code, _detail(resp)) == (403, REFUSED)
+
+
+@pytest.mark.parametrize(
+    ("script", "chosen"),
+    [
+        # The order decides, not who answers first.
+        ({2: ("yes", 0.1), 5: "yes"}, 2),
+        # No answer from an earlier one does not hide a later yes.
+        ({1: httpx.Response(503), 4: "yes"}, 4),
+        # Nor does one that never answers, when the time is up.
+        ({1: "hang", 6: "yes"}, 6),
+    ],
+)
+def test_which_workspace_is_chosen(
+    monkeypatch: pytest.MonkeyPatch, script: dict[int, Any], chosen: int
+) -> None:
+    door, claims = _six(monkeypatch, script, deadline=1.0)
+    resp, reached = _dispatch(claims, path="/api/v1/workspaces")
+    assert resp.status_code == 200
+    assert reached["ctx"].workspace_id == UUID(int=chosen)
+    assert door.in_flight == 0
+
+
+def test_a_yes_stops_the_asking(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first in order says yes: the hung ones are called off, the ones still
+    queued are never asked, and nobody waits for the deadline."""
+    many = [UUID(int=n) for n in range(1, 41)]
+    script: dict[int, Any] = dict.fromkeys(range(2, 41), "hang")
+    door, claims = _six(monkeypatch, {**script, 1: "yes"}, deadline=30, member_of=many)
+    still_asking: list[int] = []
+
+    async def _member(uc_uid: str, workspace_id: UUID) -> bool:
+        still_asking.append(door.in_flight)
+        return True
+
+    monkeypatch.setattr(authmod, "is_workspace_member", _member)
+    started = time.monotonic()
+    resp, reached = _dispatch(claims, path="/api/v1/me")
+    assert time.monotonic() - started < 5
+    assert resp.status_code == 200
+    assert reached["ctx"].workspace_id == many[0]
+    assert len(door.asked) <= 1 + authmod._OTHER_WORKSPACES_AT_A_TIME
+    # Called off and wound down before the request goes on, not some time later.
+    assert still_asking == [0]
+
+
+def test_a_question_that_will_not_be_called_off_does_not_hold_the_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, claims = _six(monkeypatch, {}, deadline=0.3)
+    monkeypatch.setattr(authmod, "_OTHER_WORKSPACES_CANCEL_SECONDS", 0.3)
+
+    async def _stuck(workspace_id: UUID) -> UUID:
+        if workspace_id == SIX[2]:
+            try:
+                await asyncio.sleep(20)
+            except asyncio.CancelledError:
+                await asyncio.sleep(10)
+        return workspace_id
+
+    monkeypatch.setattr(authmod, "workspace_org", _stuck)
+    started = time.monotonic()
+    resp, reached = _dispatch(claims, path="/api/v1/me")
+    assert time.monotonic() - started < 5
+    assert (resp.status_code, _detail(resp)) == (503, UNANSWERED)
+    assert reached == {}
+
+
+def test_a_database_error_while_choosing_is_not_a_no(monkeypatch: pytest.MonkeyPatch) -> None:
+    """It propagates (a 500), as it does for a workspace the request names."""
+    _, claims = _six(monkeypatch, {})
+
+    async def _broken(workspace_id: UUID) -> UUID:
+        if workspace_id == SIX[4]:
+            raise OperationalError("SELECT", {}, ConnectionRefusedError("connect"))
+        return workspace_id
+
+    monkeypatch.setattr(authmod, "workspace_org", _broken)
+    with pytest.raises(OperationalError):
+        _dispatch(claims, path="/api/v1/me")
 
 
 # --- no per-request cache: a removal is seen on the very next request ----------

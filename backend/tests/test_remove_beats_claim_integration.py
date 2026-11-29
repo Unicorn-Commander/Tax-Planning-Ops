@@ -211,14 +211,16 @@ def _auth(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-async def _seed_firm(admin_conn: Any, owner_sub: str, firm_ws: UUID) -> None:
-    """Seed a firm workspace bound to org A with an ACTIVE owner row (the
+async def _seed_firm(
+    admin_conn: Any, owner_sub: str, firm_ws: UUID, org: str = ORG_A
+) -> None:
+    """Seed a firm workspace bound to ``org`` with an ACTIVE owner row (the
     sanctioned provisioning shape: workspaces row + membership row)."""
     await admin_conn.execute(
         "INSERT INTO workspaces (id, name, org_id) VALUES ($1, $2, $3::uuid)",
         str(firm_ws),
         FIRM_NAME,
-        ORG_A,
+        org,
     )
     await admin_conn.execute(
         "INSERT INTO workspace_membership "
@@ -947,6 +949,48 @@ async def test_no_header_and_a_removed_default_still_lists_the_others(
     assert await _tombstone(admin_conn, member_key, ws_a) is True
     roster = client.get(f"/api/v1/workspaces/{ws_a}/members", headers=owner_a).json()
     assert [row["role"] for row in roster] == ["owner"]
+
+
+async def test_no_header_finds_the_sixth_of_six_other_workspaces(
+    make_client: Any, admin_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Removed from the claimed A and a member of six others, each in its own
+    org, with Ops-Center entitling only the sixth: /me and /workspaces open
+    there. With none entitled they are refused; with one unanswered, a 503."""
+    client = make_client()
+    _, _, member, member_key = await _removed_member(client, admin_conn)
+    others, orgs = [uuid4() for _ in range(6)], [str(uuid4()) for _ in range(6)]
+    for workspace, org in zip(others, orgs, strict=True):
+        await _seed_firm(admin_conn, member_key, workspace, org)
+    asked: list[str] = []
+    entitled: set[str] = set()
+    silent: set[str] = set()
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        org = request.url.params["org_id"]
+        asked.append(org)
+        if org in silent:
+            raise httpx.ReadTimeout("slow", request=request)
+        return httpx.Response(200, json=_body(org in entitled, org))
+
+    monkeypatch.setitem(globals(), "ENTITLED", answer)
+    for path in ("/api/v1/me", "/api/v1/workspaces"):
+        asked.clear()
+        refused = client.get(path, headers=member)
+        assert refused.status_code == 403, refused.text
+        assert sorted(asked) == sorted(orgs)
+        silent.add(orgs[0])
+        unsure = client.get(path, headers=member)
+        assert unsure.status_code == 503, unsure.text
+        silent.clear()
+    entitled.add(orgs[5])
+    me = client.get("/api/v1/me", headers=member)
+    assert me.status_code == 200, me.text
+    assert me.json()["workspace_id"] == str(others[5])
+    listed = client.get("/api/v1/workspaces", headers=member)
+    assert listed.status_code == 200, listed.text
+    assert [w["workspaceId"] for w in listed.json() if w["isDefault"]] == [str(others[5])]
+    assert {w["workspaceId"] for w in listed.json()} == {str(ws) for ws in others}
 
 
 async def test_mcp_tool_call_into_a_removed_workspace_is_refused_by_the_loopback(

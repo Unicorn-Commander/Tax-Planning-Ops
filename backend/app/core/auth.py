@@ -15,7 +15,7 @@ from starlette.responses import JSONResponse, Response
 from app.core.config import Settings
 from app.core.request_context import current_door, normalize_door
 from app.db.session import async_session_maker
-from app.integrations.control_plane import tax_ops_org
+from app.integrations.control_plane import EntitlementUnansweredError, tax_ops_org
 from app.integrations.keycloak import KeycloakVerifier
 from app.oauth_discovery import bearer_token_present, is_mcp_path, mcp_www_authenticate
 from app.schemas.auth import MEMBERSHIP_INACTIVE_DETAIL, AuthContext
@@ -63,10 +63,19 @@ NOT_ENTITLED_DETAIL = "Tax-Planning-Ops is not included in your plan"
 # the invitation body.
 _INVITATION_ACCEPT_PATH = re.compile(r"/api/v1/workspaces/[0-9a-fA-F-]{36}/members")
 
-# The reads that tell a person which workspaces they have, and how many of them
-# the door is asked about when the default one is closed to them.
+# The reads that tell a person which workspaces they have. When the default one
+# is closed to them the door is asked about EVERY other one, this many at a time
+# and for this long in total; running out of time is a 503, never a refusal.
 _OWN_WORKSPACES_PATHS = frozenset({"/api/v1/me", "/api/v1/workspaces"})
-_MAX_OTHER_WORKSPACES_ASKED = 5
+_OTHER_WORKSPACES_AT_A_TIME = 4
+_OTHER_WORKSPACES_DEADLINE_SECONDS = 5.0
+# How long the questions no longer needed get to wind down.
+_OTHER_WORKSPACES_CANCEL_SECONDS = 1.0
+
+# 503 body when a workspace could not be chosen because Ops-Center did not answer.
+ENTITLEMENT_UNANSWERED_DETAIL = (
+    "could not check which of your workspaces include Tax-Planning-Ops; try again"
+)
 
 # 403 body for a verified token with NO end-user identity (a service/M2M
 # principal) that tried to enter the self-serve path (TPO-MACH-1). Same
@@ -227,7 +236,12 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
         self.verifier = verifier or KeycloakVerifier(settings)
 
     async def _entitled_org(
-        self, claims: dict[str, Any], target: UUID | None, bearer: str
+        self,
+        claims: dict[str, Any],
+        target: UUID | None,
+        bearer: str,
+        *,
+        raise_unanswered: bool = False,
     ) -> UUID | None:
         """The org that entitles this caller to the workspace being entered.
 
@@ -255,6 +269,7 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
             sub=str(claims.get("sub") or ""),
             settings=self.settings,
             org_id=str(bound) if bound else None,
+            raise_unanswered=raise_unanswered,
         )
         return UUID(answered) if answered else None
 
@@ -264,7 +279,7 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
         """The workspace a person removed from their default one enters instead,
         for the two reads that tell them where they still belong: a claimed
         workspace first, else one of their memberships, never one they were
-        removed from, and the first the door allows. 403 when there is none.
+        removed from, and the first the door allows. 403 when it allows none.
 
         This only CHOOSES: the caller feeds the answer through the same path a
         header selection takes, and that path admits or refuses it."""
@@ -279,9 +294,50 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
             )
         if not self.settings.ENTITLEMENT_CHECK_ENABLED:
             return kept[0]
-        for workspace_id in kept[:_MAX_OTHER_WORKSPACES_ASKED]:
-            if await self._entitled_org(claims, workspace_id, bearer) is not None:
-                return workspace_id
+        return await self._first_entitled(claims, kept, bearer)
+
+    async def _first_entitled(
+        self, claims: dict[str, Any], candidates: list[UUID], bearer: str
+    ) -> UUID:
+        """The first of ``candidates``, in their order (so /me and /workspaces
+        pick the same one), that the door allows. Every candidate is asked, a few
+        at a time; a later one's yes is taken only once each earlier one has
+        answered or run out of time. 403 only when EVERY one was answered no; a
+        candidate with no answer by the deadline (or whose call failed) makes it
+        a 503, which the caller may retry. Nothing is cached here."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _OTHER_WORKSPACES_DEADLINE_SECONDS
+        slots = asyncio.Semaphore(_OTHER_WORKSPACES_AT_A_TIME)
+
+        async def allowed(workspace_id: UUID) -> bool | None:
+            async with slots:
+                try:
+                    org = await self._entitled_org(
+                        claims, workspace_id, bearer, raise_unanswered=True
+                    )
+                except EntitlementUnansweredError:
+                    return None
+            return org is not None
+
+        tasks = [asyncio.create_task(allowed(ws)) for ws in candidates]
+        unanswered = False
+        try:
+            for workspace_id, task in zip(candidates, tasks, strict=True):
+                await asyncio.wait((task,), timeout=max(0.0, deadline - loop.time()))
+                answer = task.result() if task.done() else None
+                if answer:
+                    return workspace_id
+                unanswered = unanswered or answer is None
+        finally:
+            for task in tasks:
+                task.cancel()
+            winding_down = asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.wait((winding_down,), timeout=_OTHER_WORKSPACES_CANCEL_SECONDS)
+        if unanswered:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=ENTITLEMENT_UNANSWERED_DETAIL,
+            )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail=NOT_ENTITLED_DETAIL
         )
