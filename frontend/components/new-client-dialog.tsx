@@ -8,7 +8,7 @@
 // submit button disables while a request is in flight, so a double click cannot
 // create two clients.
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { X } from "lucide-react";
 import api from "@/lib/api";
@@ -32,6 +32,7 @@ export function NewClientDialog({ open, onClose }: { open: boolean; onClose: () 
   const [form, setForm] = useState<NewClientForm>(EMPTY_NEW_CLIENT_FORM);
   const [fieldErrors, setFieldErrors] = useState<Partial<Record<keyof NewClientForm, string>>>({});
   const [serverError, setServerError] = useState<string | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
 
   const create = useAction(async (): Promise<void> => {
     const errors = validateNewClient(form);
@@ -50,12 +51,16 @@ export function NewClientDialog({ open, onClose }: { open: boolean; onClose: () 
   });
 
   // Fresh form every time the dialog opens; clear any stale error (field or
-  // server) so a reopen never shows the last failure.
+  // server). Remember the opener so focus returns to it on close.
   useEffect(() => {
     if (open) {
+      openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setForm(EMPTY_NEW_CLIENT_FORM);
       setFieldErrors({});
       setServerError(null);
+    } else if (openerRef.current) {
+      openerRef.current.focus();
+      openerRef.current = null;
     }
   }, [open]);
 
@@ -107,6 +112,12 @@ export function NewClientDialog({ open, onClose }: { open: boolean; onClose: () 
           </button>
         </div>
 
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            submit();
+          }}
+        >
         <div className="space-y-4 px-5 py-5">
           <label className="block">
             <span className="mb-1 block font-mono text-[10.5px] uppercase tracking-[0.08em] text-[var(--g-ink-3)]">
@@ -169,13 +180,14 @@ export function NewClientDialog({ open, onClose }: { open: boolean; onClose: () 
         </div>
 
         <div className="flex justify-end gap-2 border-t border-[var(--g-hairline-soft)] px-5 py-4">
-          <Button variant="ghost" onClick={onClose} disabled={create.pending}>
+          <Button variant="ghost" type="button" onClick={onClose} disabled={create.pending}>
             Cancel
           </Button>
-          <Button variant="ink" onClick={submit} disabled={create.pending || !form.display_name.trim()}>
+          <Button variant="ink" type="submit" disabled={create.pending || !form.display_name.trim()}>
             {create.pending ? "Creating…" : "Create client"}
           </Button>
         </div>
+        </form>
       </div>
     </div>
   );
