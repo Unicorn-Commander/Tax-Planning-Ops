@@ -59,6 +59,25 @@ export function validateNewClient(form: NewClientForm): Partial<Record<keyof New
   return errors;
 }
 
+/** Map a failed POST /clients to one plain line of copy for the dialog.
+ *  403 is a role problem the user can act on; 5xx and network failures are
+ *  "not saved, try again" (the request may or may not have landed, so the
+ *  copy never claims it did). Other 4xx show the server's own detail when it
+ *  is a plain string (e.g. a validation message), else the generic line. */
+export function createClientErrorMessage(error: unknown): string {
+  const response = (error as { response?: { status?: number; data?: { detail?: unknown } } } | null | undefined)?.response;
+  const status = response?.status;
+  if (status === 403) {
+    return "You do not have permission to add clients. Ask an owner or admin of your firm.";
+  }
+  if (status === undefined || status >= 500) {
+    return "The client was not saved. Try again.";
+  }
+  const detail = response?.data?.detail;
+  if (typeof detail === "string" && detail.trim()) return detail;
+  return "The client was not saved. Try again.";
+}
+
 /** Build the POST /clients body from a form. Assumes validateNewClient passed;
  *  trims the name, uppercases the state, and sends null for a blank state. */
 export function buildClientPayload(form: NewClientForm): ClientPayload {

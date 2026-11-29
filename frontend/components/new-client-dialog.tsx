@@ -19,6 +19,7 @@ import {
   EMPTY_NEW_CLIENT_FORM,
   validateNewClient,
   buildClientPayload,
+  createClientErrorMessage,
   type NewClientForm,
 } from "@/lib/create-client";
 
@@ -30,6 +31,7 @@ export function NewClientDialog({ open, onClose }: { open: boolean; onClose: () 
   const router = useRouter();
   const [form, setForm] = useState<NewClientForm>(EMPTY_NEW_CLIENT_FORM);
   const [fieldErrors, setFieldErrors] = useState<Partial<Record<keyof NewClientForm, string>>>({});
+  const [serverError, setServerError] = useState<string | null>(null);
 
   const create = useAction(async (): Promise<void> => {
     const errors = validateNewClient(form);
@@ -38,28 +40,35 @@ export function NewClientDialog({ open, onClose }: { open: boolean; onClose: () 
       return;
     }
     setFieldErrors({});
-    const res = await api.post<ClientCreated>("/clients", buildClientPayload(form));
-    onClose();
-    router.push(`/c/${res.data.id}/return`);
+    try {
+      const res = await api.post<ClientCreated>("/clients", buildClientPayload(form));
+      onClose();
+      router.push(`/c/${res.data.id}/return`);
+    } catch (err) {
+      setServerError(createClientErrorMessage(err));
+    }
   });
 
-  // Fresh form every time the dialog opens; clear any stale error.
+  // Fresh form every time the dialog opens; clear any stale error (field or
+  // server) so a reopen never shows the last failure.
   useEffect(() => {
     if (open) {
       setForm(EMPTY_NEW_CLIENT_FORM);
       setFieldErrors({});
+      setServerError(null);
     }
   }, [open]);
 
-  // Escape closes the dialog.
+  // Escape closes the dialog, but never while a create is in flight (the
+  // request may still land; closing mid-flight invites a duplicate client).
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !create.pending) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [open, onClose, create.pending]);
 
   if (!open) return null;
 
@@ -154,8 +163,8 @@ export function NewClientDialog({ open, onClose }: { open: boolean; onClose: () 
             </label>
           </div>
 
-          {create.error ? (
-            <p className="text-[13px] text-[var(--cliff)]">{create.error}</p>
+          {serverError ? (
+            <p className="text-[13px] text-[var(--cliff)]">{serverError}</p>
           ) : null}
         </div>
 

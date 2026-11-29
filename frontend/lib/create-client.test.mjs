@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   validateNewClient,
   buildClientPayload,
+  createClientErrorMessage,
   FILING_STATUSES,
   EMPTY_NEW_CLIENT_FORM,
 } from "./create-client.ts";
@@ -57,4 +58,26 @@ test("the empty form defaults filing status to single and is otherwise blank", (
   assert.equal(EMPTY_NEW_CLIENT_FORM.filing_status_default, "single");
   assert.equal(EMPTY_NEW_CLIENT_FORM.display_name, "");
   assert.equal(EMPTY_NEW_CLIENT_FORM.primary_state, "");
+});
+
+const axiosLike = (status, data) => ({ isAxiosError: true, message: `Request failed with status code ${status}`, response: { status, data } });
+
+test("a 403 tells the user to ask an owner or admin", () => {
+  assert.equal(
+    createClientErrorMessage(axiosLike(403, { detail: "Forbidden" })),
+    "You do not have permission to add clients. Ask an owner or admin of your firm.",
+  );
+});
+
+test("5xx and network failures say the client was not saved", () => {
+  const notSaved = "The client was not saved. Try again.";
+  assert.equal(createClientErrorMessage(axiosLike(500, { detail: "boom" })), notSaved);
+  assert.equal(createClientErrorMessage(axiosLike(503, undefined)), notSaved);
+  assert.equal(createClientErrorMessage({ isAxiosError: true, message: "Network Error" }), notSaved);
+  assert.equal(createClientErrorMessage(new Error("Network Error")), notSaved);
+});
+
+test("other 4xx show a plain string detail, else the generic line", () => {
+  assert.equal(createClientErrorMessage(axiosLike(400, { detail: "Name is required." })), "Name is required.");
+  assert.equal(createClientErrorMessage(axiosLike(422, { detail: [{ msg: "field required" }] })), "The client was not saved. Try again.");
 });
