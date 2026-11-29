@@ -41,6 +41,15 @@ def env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ENTITLEMENT_CHECK_ENABLED", "false")
     monkeypatch.delenv("GARAGE_ACCESS_KEY", raising=False)
     monkeypatch.delenv("GARAGE_SECRET_KEY", raising=False)
+    import app.core.auth as authmod
+
+    async def _not_removed(*_args: object) -> bool:
+        """No database here: the caller has no removal on record (TPO-REMOVE-1
+        added this check to the request path; without the stub it opens a
+        Postgres connection, which CI's plain pytest step does not have)."""
+        return False
+
+    monkeypatch.setattr(authmod, "membership_is_removed", _not_removed)
     get_settings.cache_clear()
 
 
