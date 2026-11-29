@@ -19,6 +19,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import api from "@/lib/api";
 import { pickBracketSet } from "@/lib/brackets";
 import { DevOnly } from "@/components/dev-only";
@@ -116,7 +117,9 @@ const Q_NODES = [
   { label: "APR 15", q: 1 }, { label: "JUN 15", q: 2 }, { label: "SEP 15", q: 3 }, { label: "JAN 15", q: 4 },
 ];
 export default function DeskPage() {
+  const router = useRouter();
   const [clients, setClients] = useState<ClientRow[] | null>(null);
+  const [clientsFailed, setClientsFailed] = useState(false);
   const [scanOrder, setScanOrder] = useState<string[] | null>(null);
   const [overviews, setOverviews] = useState<Record<string, Overview>>({});
   const [sets, setSets] = useState<BracketSet[]>([]);
@@ -125,7 +128,13 @@ export default function DeskPage() {
   // [live] duty band roster (null = loading; [] = empty/unavailable → honest empty state)
   const [duty, setDuty] = useState<RegistryAgent[] | null>(null);
 
-  useEffect(() => { api.get("/clients").then((r) => setClients(Array.isArray(r.data) ? r.data : (r.data?.clients ?? []))).catch(() => setClients([])); }, []);
+  useEffect(() => { api.get("/clients").then((r) => setClients(Array.isArray(r.data) ? r.data : (r.data?.clients ?? []))).catch(() => { setClients([]); setClientsFailed(true); }); }, []);
+  // An empty firm workspace belongs at the front door (/start), not at an empty
+  // desk. Only a confirmed-empty load counts: a failed /clients call must not
+  // bounce a populated firm off its desk.
+  useEffect(() => {
+    if (!clientsFailed && clients !== null && clients.length === 0) router.replace("/start");
+  }, [clients, clientsFailed, router]);
   // [live] agent registry — the duty band's presence + last activity
   useEffect(() => { api.get<{ agents: RegistryAgent[] }>("/agents/registry").then((r) => setDuty(Array.isArray(r.data?.agents) ? r.data.agents : [])).catch(() => setDuty([])); }, []);
   useEffect(() => { api.get("/admin/tax-bracket-sets").then((r) => setSets(r.data)).catch(() => setSets([])); }, []);
