@@ -1,22 +1,25 @@
 """ASGI middleware that refuses oversized return uploads before anything else.
 
-TPO-UP-1 (R3/R4): the 413 must come BEFORE multipart parsing, before the
-tenant database dependency and before auth reads a database — but it must NOT
-skip CORS. It is therefore a pure ASGI middleware (no BaseHTTPMiddleware)
-added INSIDE the CORS middleware and OUTSIDE the auth middleware, scoped to
-the one upload route and method:
+TPO-UP-1 (R3/R4/R5): the 413 must come BEFORE multipart parsing and before the
+tenant database dependency, INSIDE the CORS middleware (a refused upload still
+carries the Access-Control-* headers). It is therefore a pure ASGI middleware
+(no BaseHTTPMiddleware) scoped to the one upload route and method:
 
+  * a Content-Length header that is negative, non-numeric or duplicated with
+    different values is a 400 (same JSON error shape as the route);
   * a declared Content-Length larger than the cap + a named framing allowance
     is refused from the headers alone — the body is never read;
-  * a body WITHOUT Content-Length (chunked) is read here with a running cap
-    BEFORE the app is invoked, so a refused body never reaches the multipart
-    parser or the tenant DB dependency; on the first byte past the cap the 413
-    goes out and reading stops (the rest is never consumed).
+  * whatever the header says, the received bytes are ALWAYS counted against
+    the same limit (R5-1: a short declared length, or none at all, must not
+    let a longer body through). The body is buffered up to the limit before
+    the app is invoked — so a refused body never reaches the multipart parser
+    or the tenant DB dependency — and on the first byte past the limit the
+    413 goes out and reading stops (the rest is never consumed).
 
 Exactly one response is ever produced (never a second ``http.response.start``),
-and an exception or client disconnect while reading the body is handled here
-instead of surfacing as a 500. The 413 body is the same JSON the route itself
-raises.
+and an exception or client disconnect while reading the body is answered here
+(400, dropped if the client is gone) instead of surfacing as a 500. The 413/400
+bodies are the same JSON shape the route itself raises.
 """
 from __future__ import annotations
 
@@ -39,18 +42,34 @@ _UPLOAD_PREFIX = "/api/v1/client-tax-years/"
 _UPLOAD_SUFFIX = "/documents/form-1040"
 
 
-def _too_large_body(cap: int) -> bytes:
-    return json.dumps({"detail": f"file exceeds {cap} bytes"}).encode("utf-8")
+class _InvalidContentLengthError(Exception):
+    """Content-Length present but not a single non-negative integer."""
+
+
+def _error_body(detail: str) -> bytes:
+    return json.dumps({"detail": detail}).encode("utf-8")
 
 
 def _declared_length(scope: Scope) -> int | None:
-    for key, value in scope.get("headers") or []:
-        if key == b"content-length":
-            try:
-                return int(value)
-            except ValueError:
-                return None
-    return None
+    """Strict Content-Length parse: ``None`` when absent, the single declared
+    value when every header agrees on one non-negative integer, otherwise
+    ``_InvalidContentLengthError`` (negative, non-numeric, or duplicated with
+    different values)."""
+    values = [v for k, v in scope.get("headers") or [] if k == b"content-length"]
+    if not values:
+        return None
+    parsed: set[int] = set()
+    for raw in values:
+        try:
+            value = int(raw.strip())
+        except ValueError:
+            raise _InvalidContentLengthError from None
+        if value < 0:
+            raise _InvalidContentLengthError
+        parsed.add(value)
+    if len(parsed) != 1:
+        raise _InvalidContentLengthError
+    return parsed.pop()
 
 
 class UploadCapMiddleware:
@@ -71,13 +90,12 @@ class UploadCapMiddleware:
             and path.endswith(_UPLOAD_SUFFIX)
         )
 
-    async def _respond_413(self, send: Send) -> None:
-        body = _too_large_body(self.cap)
+    async def _respond(self, status: int, body: bytes, send: Send) -> None:
         try:
             await send(
                 {
                     "type": "http.response.start",
-                    "status": 413,
+                    "status": status,
                     "headers": [
                         (b"content-type", b"application/json"),
                         (b"content-length", str(len(body)).encode("latin-1")),
@@ -86,7 +104,10 @@ class UploadCapMiddleware:
             )
             await send({"type": "http.response.body", "body": body})
         except Exception:  # noqa: BLE001 - client already gone; nothing to do.
-            logger.debug("upload-cap 413 could not be delivered (client gone?)")
+            logger.debug("upload-cap response could not be delivered (client gone?)")
+
+    async def _respond_413(self, send: Send) -> None:
+        await self._respond(413, _error_body(f"file exceeds {self.cap} bytes"), send)
 
     @staticmethod
     def _replay(chunks: list[bytes]) -> Receive:
@@ -111,19 +132,20 @@ class UploadCapMiddleware:
             await self.app(scope, receive, send)
             return
 
-        declared = _declared_length(scope)
+        try:
+            declared = _declared_length(scope)
+        except _InvalidContentLengthError:
+            await self._respond(400, _error_body("invalid Content-Length header"), send)
+            return
         if declared is not None and declared > self.allowed:
-            # Refuse from the headers: the body is never read.
+            # Fast refusal from the headers: the body is never read.
             await self._respond_413(send)
             return
-        if declared is not None:
-            # Declared and within the gate: the declared length bounds memory
-            # and the upload service enforces the exact file cap. Pass through.
-            await self.app(scope, receive, send)
-            return
 
-        # No Content-Length (chunked): read with a running cap BEFORE the app
-        # runs, so a refused body never reaches the parser or the DB dependency.
+        # R5-1: ALWAYS count the received bytes against the limit, whatever
+        # Content-Length claims (a short declared length with a longer body
+        # must not pass). Buffer up to the limit BEFORE the app runs, so a
+        # refused body never reaches the parser or the tenant DB dependency.
         chunks: list[bytes] = []
         total = 0
         while True:

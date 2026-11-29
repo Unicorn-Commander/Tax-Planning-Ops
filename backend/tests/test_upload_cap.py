@@ -1,16 +1,17 @@
-"""TPO-UP-1 (R3/R4): POST /client-tax-years/{id}/documents/form-1040 must
+"""TPO-UP-1 (R3/R4/R5): POST /client-tax-years/{id}/documents/form-1040 must
 refuse an oversize body with 413 BEFORE multipart parsing and BEFORE the
 tenant database dependency, and must accept a 1 MB PDF with 201.
 
 The 413 is answered by a pure ASGI middleware (app.middleware.upload_cap),
-added INSIDE the CORS middleware and OUTSIDE the auth middleware, scoped to
-the upload route and method only:
+added INSIDE the CORS middleware, scoped to the upload route and method only:
 
+  * a negative / non-numeric / conflicting-duplicate Content-Length is a 400
+    with the route's JSON error shape (R5-1);
   * declared Content-Length over the cap + a named 64 KiB framing allowance:
     refused from the headers, the body is never read;
-  * a body without Content-Length (chunked): read with a running cap before
-    the app runs, so a refused body never reaches the parser or the DB
-    dependency; the 413 goes out on the first byte past the cap.
+  * whatever the header says, received bytes are ALWAYS counted against the
+    same limit (R5-1): a short declared length with a longer streamed body
+    still gets 413 before the app runs.
 
 Probes count multipart parses and tenant-db dependency calls: both are ZERO on
 a refused request (declared and chunked). The chunked test really streams more
@@ -286,6 +287,102 @@ def test_oversize_413_keeps_cors_headers(monkeypatch: pytest.MonkeyPatch) -> Non
     status, headers = asyncio.run(go())
     assert status == 413
     assert headers.get(b"access-control-allow-origin") == b"http://localhost:3000"
+
+
+async def _stream_body(app: ASGIApp, scope: dict[str, Any], total_target: int) -> tuple[int, bytes, int]:
+    """Drive the raw app streaming 64 KiB chunks until total_target bytes have
+    been offered; returns (status, body, bytes_offered)."""
+    chunk = b"x" * (64 * 1024)
+    offered = 0
+
+    async def receive() -> Message:
+        nonlocal offered
+        if offered >= total_target:
+            return {"type": "http.request", "body": b"", "more_body": False}
+        offered += len(chunk)
+        return {"type": "http.request", "body": chunk, "more_body": True}
+
+    status, body = await _drive(app, scope, receive)
+    return status, body, offered
+
+
+def test_short_declared_length_with_long_body_rejected_413(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5-1: Content-Length: 10 with a body that streams past the cap must
+    still be refused — received bytes are counted whatever the header says."""
+    probes = _Probes()
+    app = _raw_gated_app(monkeypatch, probes)
+
+    async def go() -> tuple[int, bytes, int]:
+        scope = _scope([(b"content-length", b"10")])
+        return await _stream_body(app, scope, ALLOWED + 1024 * 1024)
+
+    status, body, offered = asyncio.run(go())
+    assert status == 413, body
+    assert b"file exceeds" in body
+    assert offered > MAX_UPLOAD_BYTES, f"only {offered} bytes streamed"
+    assert probes.multipart_parses == 0, "multipart parser ran on a refused request"
+    assert probes.db_dep_calls == 0, "tenant database dependency ran on a refused request"
+
+
+def test_negative_content_length_rejected_400(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R5-1: a negative Content-Length is a 400 with the route's JSON shape."""
+    probes = _Probes()
+    app = _raw_gated_app(monkeypatch, probes)
+
+    async def go() -> tuple[int, bytes]:
+        scope = _scope([(b"content-length", b"-1")])
+
+        async def receive() -> Message:
+            return {"type": "http.request", "body": SMALL_BODY, "more_body": False}
+
+        return await _drive(app, scope, receive)
+
+    status, body = asyncio.run(go())
+    assert status == 400, body
+    assert b"invalid Content-Length" in body
+    assert probes.db_dep_calls == 0
+
+
+def test_non_numeric_content_length_rejected_400(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R5-1: a non-numeric Content-Length is a 400 with the route's JSON shape."""
+    probes = _Probes()
+    app = _raw_gated_app(monkeypatch, probes)
+
+    async def go() -> tuple[int, bytes]:
+        scope = _scope([(b"content-length", b"not-a-number")])
+
+        async def receive() -> Message:
+            return {"type": "http.request", "body": SMALL_BODY, "more_body": False}
+
+        return await _drive(app, scope, receive)
+
+    status, body = asyncio.run(go())
+    assert status == 400, body
+    assert b"invalid Content-Length" in body
+    assert probes.db_dep_calls == 0
+
+
+def test_conflicting_content_length_headers_rejected_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5-1: two Content-Length headers with different values are a 400."""
+    probes = _Probes()
+    app = _raw_gated_app(monkeypatch, probes)
+
+    async def go() -> tuple[int, bytes]:
+        scope = _scope([(b"content-length", b"100"), (b"content-length", b"200")])
+
+        async def receive() -> Message:
+            return {"type": "http.request", "body": SMALL_BODY, "more_body": False}
+
+        return await _drive(app, scope, receive)
+
+    status, body = asyncio.run(go())
+    assert status == 400, body
+    assert b"invalid Content-Length" in body
+    assert probes.db_dep_calls == 0
 
 
 def test_one_mb_pdf_still_accepted_201(monkeypatch: pytest.MonkeyPatch) -> None:
