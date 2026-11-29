@@ -321,20 +321,3 @@ async def confirm_return(
     )
     await db.flush()
     return snapshot
-
-
-def _content_length_exceeds(request: Any, cap: int) -> bool:
-    """True when the request Content-Length is present and over the cap.
-
-    Starlette's multipart parser spools file parts through its own
-    SpooledTemporaryFile (default 1 MB), so a chunked read of the
-    UploadFile cannot reject a part before the spool has buffered it — the
-    only pre-read rejection that bounds memory is the Content-Length check.
-    """
-    raw = request.headers.get("content-length")
-    if raw is None:
-        return False
-    try:
-        return int(raw) > cap
-    except ValueError:
-        return False

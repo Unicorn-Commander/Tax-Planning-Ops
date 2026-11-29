@@ -23,7 +23,6 @@ from app.schemas.extraction import (
 )
 from app.services.extraction import (
     UploadTooLargeError,
-    _content_length_exceeds,
     confirm_return,
     correct_field,
     create_tax_year,
@@ -61,17 +60,12 @@ async def post_form1040_document(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             detail="PDF required",
         )
-    # Reject an oversize body BEFORE the multipart part is spooled/read
-    # (TPO-UP-1): Content-Length is the only size known before the body
-    # arrives, and a part spooled past the cap cannot be un-spooled. The
-    # 413 is raised directly (not via UploadTooLargeError) because the
-    # handler runs inside the middleware's call_next task, where a
-    # non-HTTPException would be re-raised and surface as a 500.
-    if _content_length_exceeds(request, settings.MAX_UPLOAD_BYTES):
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"file exceeds {settings.MAX_UPLOAD_BYTES} bytes",
-        )
+    # The exact cap is on the FILE bytes, enforced by the upload service's
+    # chunked read with a running cap (TPO-UP-1 / R4-2): a file of exactly
+    # MAX_UPLOAD_BYTES is accepted, one byte more raises UploadTooLargeError
+    # (413). The body-level gate (app.middleware.upload_cap) already bounds
+    # memory before this handler runs, so the handler must NOT compare the
+    # whole multipart length (file + framing) against the file cap.
     try:
         return await upload_return_document(
             db,
