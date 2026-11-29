@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 
 from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy import text
@@ -9,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from app.core.config import Settings, get_settings
-from app.schemas.auth import AuthContext
+from app.schemas.auth import MEMBERSHIP_INACTIVE_DETAIL, AuthContext
 
 _settings = get_settings()
 
@@ -102,6 +103,10 @@ def get_auth_context(request: Request) -> AuthContext:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="authentication context unresolved",
         )
+    if ctx.membership_removed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=MEMBERSHIP_INACTIVE_DETAIL
+        )
     return ctx
 
 
@@ -147,6 +152,24 @@ async def get_tenant_db(
         except Exception:
             await session.rollback()
             raise
+
+
+async def get_invitation_accept_db(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> AsyncGenerator[AsyncSession, None]:
+    """The session of the invitation-accept route. A removed member (a context
+    marked membership_removed, TPO-REMOVE-1) gets a session bound to NO tenant:
+    only the accept definer, which checks the token, the workspace and the
+    invitee, may put them in one. Everyone else gets get_tenant_db."""
+    ctx = getattr(request.state, "auth_context", None)
+    removed = isinstance(ctx, AuthContext) and ctx.membership_removed
+    if removed:
+        source = asynccontextmanager(get_db)()
+    else:
+        source = asynccontextmanager(get_tenant_db)(request, settings)
+    async with source as session:
+        yield session
 
 
 async def close_db() -> None:

@@ -34,7 +34,7 @@ from app.security.pat import (
     revoke_pat,
     validate_scopes,
 )
-from app.services.workspaces import is_workspace_member
+from app.services.workspaces import is_workspace_member, removed_workspace_ids, subject_keys
 
 router = APIRouter(tags=["personal-access-tokens"])
 
@@ -63,7 +63,8 @@ async def _validate_workspace_scope(
 
     ``None`` -> default to the caller's active workspace (deterministic scoping).
     A provided list must be non-empty and every entry must be a workspace the
-    caller can actually reach (claim-authorized OR a recorded membership).
+    caller can actually reach (claim-authorized OR a recorded membership, and
+    not one they were removed from: the tombstone beats the claim, TPO-REMOVE-1).
     """
     if requested is None:
         return (ctx.workspace_id,)
@@ -81,8 +82,12 @@ async def _validate_workspace_scope(
             detail=f"workspace_scope entries must be UUIDs: {exc}",
         ) from exc
 
+    removed = await removed_workspace_ids(subject_keys(ctx.claims), wanted)
     missing: list[UUID] = []
     for ws in wanted:
+        if ws in removed:
+            missing.append(ws)
+            continue
         if ws in ctx.authorized_workspace_ids:
             continue
         if await is_workspace_member(ctx.uc_uid, ws):

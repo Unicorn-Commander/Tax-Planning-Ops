@@ -45,6 +45,17 @@ def _refuse(reason: str) -> None:
     logger.warning("tax_ops_access refused: %s", reason)
 
 
+class EntitlementUnansweredError(Exception):
+    """Ops-Center gave no answer (timeout, connection error, 408/429/5xx, a body
+    that is not an answer): neither a yes nor a no. Raised only on request."""
+
+
+def _unanswered(reason: str, raise_unanswered: bool) -> None:
+    _refuse(reason)
+    if raise_unanswered:
+        raise EntitlementUnansweredError(reason)
+
+
 def _canonical_org(value: object) -> str | None:
     if not isinstance(value, str):
         return None
@@ -61,14 +72,17 @@ async def tax_ops_org(
     sub: str,
     settings: Settings,
     org_id: str | None = None,
+    raise_unanswered: bool = False,
 ) -> str | None:
     """The Ops-Center org that entitles this caller to Tax-Planning-Ops, or None.
 
     ``bearer`` is the caller's own Keycloak access token. ``org_id`` is the
     TRUSTED org of the workspace being entered (never taken from the request);
     it is forwarded as ``?org_id=`` and the answer must be for exactly that org.
-    Without it, the org Ops-Center resolves for the caller is returned. Callers
-    must check ``ENTITLEMENT_CHECK_ENABLED`` themselves: this always asks."""
+    Without it, the org Ops-Center resolves for the caller is returned. No answer
+    is a refusal (None), unless ``raise_unanswered`` asks to tell the two apart
+    (EntitlementUnansweredError). Callers must check
+    ``ENTITLEMENT_CHECK_ENABLED`` themselves: this always asks."""
     base = settings.OPS_CENTER_URL.strip().rstrip("/")
     if not base:
         _refuse("OPS_CENTER_URL is not set")
@@ -93,10 +107,13 @@ async def tax_ops_org(
                 headers={"Authorization": f"Bearer {bearer}"},
             )
     except httpx.TimeoutException:
-        _refuse("timeout")
+        _unanswered("timeout", raise_unanswered)
         return None
     except httpx.HTTPError as exc:
-        _refuse(f"connection error ({type(exc).__name__})")
+        _unanswered(f"connection error ({type(exc).__name__})", raise_unanswered)
+        return None
+    if response.status_code in (408, 429) or response.status_code >= 500:
+        _unanswered(f"status {response.status_code}", raise_unanswered)
         return None
     if response.status_code != 200:
         _refuse(f"status {response.status_code}")
@@ -104,17 +121,17 @@ async def tax_ops_org(
     try:
         body = response.json()
     except ValueError:
-        _refuse("status 200, malformed JSON")
+        _unanswered("status 200, malformed JSON", raise_unanswered)
         return None
     if not isinstance(body, dict) or not isinstance(body.get("authorized"), bool):
-        _refuse("status 200, no boolean 'authorized'")
+        _unanswered("status 200, no boolean 'authorized'", raise_unanswered)
         return None
     if body["authorized"] is not True:
         _refuse("status 200, authorized false")
         return None
     answered = _canonical_org(body.get("org_id"))
     if answered is None:
-        _refuse("status 200, no org_id")
+        _unanswered("status 200, no org_id", raise_unanswered)
         return None
     if org_id and answered != org_id:
         _refuse("status 200, org_id is not the workspace's org")

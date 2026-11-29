@@ -232,6 +232,11 @@ def _make_middleware(monkeypatch, pat_row: PATRow | None):
 
     monkeypatch.setattr(authmod, "is_workspace_member", _member)
 
+    async def _removed(keys, workspace_id):
+        raise AssertionError("a PAT is fenced by is_workspace_member, not a second read")
+
+    monkeypatch.setattr(authmod, "membership_is_removed", _removed)
+
     settings = Settings()  # ENTITLEMENT_CHECK_ENABLED defaults False -> entitled
     return authmod.JWTAuthMiddleware(
         app=lambda *a, **k: None, settings=settings, verifier=_StubVerifier()

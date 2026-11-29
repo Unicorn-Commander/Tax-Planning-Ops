@@ -9,8 +9,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import require_scopes
-from app.db.session import get_tenant_db
-from app.schemas.auth import AuthContext, WorkspaceMembership
+from app.db.session import get_invitation_accept_db, get_tenant_db
+from app.schemas.auth import MEMBERSHIP_INACTIVE_DETAIL, AuthContext, WorkspaceMembership
 from app.schemas.members import InvitationCreateIn, MemberAddIn
 from app.services.members import (
     InvalidInvitationError,
@@ -21,7 +21,12 @@ from app.services.members import (
     list_members,
     remove_member,
 )
-from app.services.workspaces import create_workspace, list_my_memberships, rename_workspace
+from app.services.workspaces import (
+    create_workspace,
+    list_my_memberships,
+    rename_workspace,
+    subject_keys,
+)
 
 router = APIRouter(prefix="/workspaces", tags=["workspaces"])
 
@@ -140,10 +145,16 @@ async def get_workspace_members(
 async def post_workspace_member(
     workspace_id: UUID,
     payload: MemberAddIn,
-    ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
-    db: AsyncSession = Depends(get_tenant_db),
+    ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",), allow_removed=True)),
+    db: AsyncSession = Depends(get_invitation_accept_db),
 ) -> WorkspaceMemberOut:
-    """Add a known subject as a member or accept a one-time invitation."""
+    """Add a known subject as a member or accept a one-time invitation.
+
+    Accepting is the one thing a removed member may still do (TPO-REMOVE-1)."""
+    if ctx.membership_removed and payload.invitation_token is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=MEMBERSHIP_INACTIVE_DETAIL
+        )
     try:
         if payload.invitation_token is not None:
             member = await accept_invitation(
@@ -151,6 +162,7 @@ async def post_workspace_member(
                 workspace_id=workspace_id,
                 actor_uc_uid=ctx.uc_uid,
                 raw_token=payload.invitation_token,
+                subject_keys=subject_keys(ctx.claims),
             )
         else:
             _require_selected_workspace(workspace_id, ctx)

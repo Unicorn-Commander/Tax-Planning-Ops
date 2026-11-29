@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from collections.abc import Callable, Iterable
 from typing import Any
 from uuid import UUID, uuid5
@@ -14,16 +15,26 @@ from starlette.responses import JSONResponse, Response
 from app.core.config import Settings
 from app.core.request_context import current_door, normalize_door
 from app.db.session import async_session_maker
-from app.integrations.control_plane import tax_ops_org
+from app.integrations.control_plane import EntitlementUnansweredError, tax_ops_org
 from app.integrations.keycloak import KeycloakVerifier
 from app.oauth_discovery import bearer_token_present, is_mcp_path, mcp_www_authenticate
-from app.schemas.auth import AuthContext
+from app.schemas.auth import MEMBERSHIP_INACTIVE_DETAIL, AuthContext
 from app.security.pat import (
     find_active_pat_by_token,
     looks_like_pat,
     touch_last_used,
 )
-from app.services.workspaces import is_workspace_member, workspace_org
+from app.services.workspaces import (
+    SERVICE_ACCOUNT_USERNAME_PREFIX,
+    NoSubjectError,
+    active_workspace_ids,
+    claimed_client_ids,
+    is_workspace_member,
+    membership_is_removed,
+    removed_workspace_ids,
+    subject_keys,
+    workspace_org,
+)
 
 logger = logging.getLogger("tax_planning_ops.entitlement")
 
@@ -44,6 +55,27 @@ _SELF_SERVE_SCOPES = frozenset({"taxplan:advisor"})
 
 # 403 body for a caller whose Ops-Center org lacks tax_ops_access.
 NOT_ENTITLED_DETAIL = "Tax-Planning-Ops is not included in your plan"
+
+# The one request a removed member may still make (TPO-REMOVE-1): the POST that
+# accepts a new invitation, the sanctioned way back in. The path alone cannot
+# tell it from add-by-uc_uid, so the context is marked membership_removed and
+# only that route's own dependencies let a marked context through, and only for
+# the invitation body.
+_INVITATION_ACCEPT_PATH = re.compile(r"/api/v1/workspaces/[0-9a-fA-F-]{36}/members")
+
+# The reads that tell a person which workspaces they have. When the default one
+# is closed to them the door is asked about EVERY other one, this many at a time
+# and for this long in total; running out of time is a 503, never a refusal.
+_OWN_WORKSPACES_PATHS = frozenset({"/api/v1/me", "/api/v1/workspaces"})
+_OTHER_WORKSPACES_AT_A_TIME = 4
+_OTHER_WORKSPACES_DEADLINE_SECONDS = 5.0
+# How long the questions no longer needed get to wind down.
+_OTHER_WORKSPACES_CANCEL_SECONDS = 1.0
+
+# 503 body when a workspace could not be chosen because Ops-Center did not answer.
+ENTITLEMENT_UNANSWERED_DETAIL = (
+    "could not check which of your workspaces include Tax-Planning-Ops; try again"
+)
 
 # 403 body for a verified token with NO end-user identity (a service/M2M
 # principal) that tried to enter the self-serve path (TPO-MACH-1). Same
@@ -154,6 +186,17 @@ def _target_workspace(claims: dict[str, Any], header_ws: str | None) -> UUID | N
     return derive_self_serve_workspace(claims)
 
 
+def _person_keys(claims: dict[str, Any]) -> tuple[str, ...]:
+    """``subject_keys`` for the removal check; a token with no subject is
+    refused here rather than checked against nothing (TPO-REMOVE-1)."""
+    try:
+        return subject_keys(claims)
+    except NoSubjectError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)
+        ) from exc
+
+
 async def _touch_pat_last_used(pat_id: UUID) -> None:
     """Best-effort last_used_at bump in its own committed session. Fire-and-
     forget: any failure is swallowed so auth is never blocked on telemetry."""
@@ -193,7 +236,12 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
         self.verifier = verifier or KeycloakVerifier(settings)
 
     async def _entitled_org(
-        self, claims: dict[str, Any], target: UUID | None, bearer: str
+        self,
+        claims: dict[str, Any],
+        target: UUID | None,
+        bearer: str,
+        *,
+        raise_unanswered: bool = False,
     ) -> UUID | None:
         """The org that entitles this caller to the workspace being entered.
 
@@ -221,8 +269,78 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
             sub=str(claims.get("sub") or ""),
             settings=self.settings,
             org_id=str(bound) if bound else None,
+            raise_unanswered=raise_unanswered,
         )
         return UUID(answered) if answered else None
+
+    async def _other_workspace(
+        self, claims: dict[str, Any], uc_uid: str, bearer: str
+    ) -> UUID:
+        """The workspace a person removed from their default one enters instead,
+        for the two reads that tell them where they still belong: a claimed
+        workspace first, else one of their memberships, never one they were
+        removed from, and the first the door allows. 403 when it allows none.
+
+        This only CHOOSES: the caller feeds the answer through the same path a
+        header selection takes, and that path admits or refuses it."""
+        _, claimed = _claim_workspace_ids(claims)
+        members = await active_workspace_ids(uc_uid)
+        candidates = list(dict.fromkeys([*sorted(claimed, key=str), *members]))
+        removed = await removed_workspace_ids(_person_keys(claims), candidates)
+        kept = [ws for ws in candidates if ws not in removed]
+        if not kept:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail=MEMBERSHIP_INACTIVE_DETAIL
+            )
+        if not self.settings.ENTITLEMENT_CHECK_ENABLED:
+            return kept[0]
+        return await self._first_entitled(claims, kept, bearer)
+
+    async def _first_entitled(
+        self, claims: dict[str, Any], candidates: list[UUID], bearer: str
+    ) -> UUID:
+        """The first of ``candidates``, in their order (so /me and /workspaces
+        pick the same one), that the door allows. Every candidate is asked, a few
+        at a time; a later one's yes is taken only once each earlier one has
+        answered or run out of time. 403 only when EVERY one was answered no; a
+        candidate with no answer by the deadline (or whose call failed) makes it
+        a 503, which the caller may retry. Nothing is cached here."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _OTHER_WORKSPACES_DEADLINE_SECONDS
+        slots = asyncio.Semaphore(_OTHER_WORKSPACES_AT_A_TIME)
+
+        async def allowed(workspace_id: UUID) -> bool | None:
+            async with slots:
+                try:
+                    org = await self._entitled_org(
+                        claims, workspace_id, bearer, raise_unanswered=True
+                    )
+                except EntitlementUnansweredError:
+                    return None
+            return org is not None
+
+        tasks = [asyncio.create_task(allowed(ws)) for ws in candidates]
+        unanswered = False
+        try:
+            for workspace_id, task in zip(candidates, tasks, strict=True):
+                await asyncio.wait((task,), timeout=max(0.0, deadline - loop.time()))
+                answer = task.result() if task.done() else None
+                if answer:
+                    return workspace_id
+                unanswered = unanswered or answer is None
+        finally:
+            for task in tasks:
+                task.cancel()
+            winding_down = asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.wait((winding_down,), timeout=_OTHER_WORKSPACES_CANCEL_SECONDS)
+        if unanswered:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=ENTITLEMENT_UNANSWERED_DETAIL,
+            )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=NOT_ENTITLED_DETAIL
+        )
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         # Stamp which door this request came through (GUI / Console / MCP / API)
@@ -339,6 +457,21 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
             # (ENTITLEMENT_CHECK_ENABLED=false) = allowed, today's behaviour.
             org_id: UUID | None = None
             target = _target_workspace(claims, header_ws)
+            uc_uid = str(claims.get("uc_uid") or claims.get("sub") or "")
+            # TPO-REMOVE-1: with no workspace named by the request, a default
+            # the person was removed from is skipped, not fatal, on the reads
+            # that list their workspaces (a browser could not learn the others
+            # otherwise). Every other route keeps the refusal below: a request
+            # must never land in a workspace nobody chose.
+            if (
+                not header_ws
+                and target is not None
+                and pat_scope is None
+                and _lists_own_workspaces(request)
+                and await membership_is_removed(_person_keys(claims), target)
+            ):
+                target = await self._other_workspace(claims, uc_uid, user_bearer)
+                header_ws = str(target)
             if self.settings.ENTITLEMENT_CHECK_ENABLED:
                 org_id = await self._entitled_org(claims, target, user_bearer)
                 if org_id is None:
@@ -350,7 +483,6 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
             # see X?" (e.g. the Accounting-Ops link check) can present it
             # instead of TPO's own service token (confused-deputy guard).
             request.state.user_bearer = user_bearer or None
-            uc_uid = str(claims.get("uc_uid") or claims.get("sub") or "")
             try:
                 workspace_id, authorized = resolve_workspace_id(claims, header_ws)
             except HTTPException as exc:
@@ -391,6 +523,30 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail="workspace selector is not authorized for this token",
                     )
+            # TPO-REMOVE-1: an app-side removal beats the token's claim. The
+            # claim path above admits on the claim and the door alone, and a
+            # removal is a SOFT delete, so the tombstone is read here, on the
+            # RESOLVED workspace, for REST and the MCP door alike (the door's
+            # loopback call re-authenticates here). No row at all keeps the
+            # claim admission; see removed_workspace_ids for the rule and
+            # subject_keys for who is looked up. The read is never cached: a
+            # removal takes effect on the next request (0 s; the door's 60 s
+            # allow-cache is not involved). Any error propagates and refuses
+            # the request. A PAT is skipped: its fence above already required
+            # an active row.
+            membership_removed = pat_scope is None and await membership_is_removed(
+                _person_keys(claims), workspace_id
+            )
+            if membership_removed and not _may_be_invitation_accept(request):
+                logger.warning(
+                    "membership_inactive: removed member refused workspace=%s uc_uid=%s",
+                    workspace_id,
+                    uc_uid,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=MEMBERSHIP_INACTIVE_DETAIL,
+                )
             if org_id is not None and workspace_id != target:
                 # Never let an answer for one workspace's org admit another.
                 raise HTTPException(
@@ -409,6 +565,7 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
                 authorized_workspace_ids=authorized,
                 scopes=scopes,
                 org_id=org_id,
+                membership_removed=membership_removed,
             )
         except HTTPException as exc:
             headers = None
@@ -432,6 +589,17 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
                 headers=headers,
             )
         return await call_next(request)
+
+
+def _may_be_invitation_accept(request: Request) -> bool:
+    return (
+        request.method == "POST"
+        and _INVITATION_ACCEPT_PATH.fullmatch(request.scope["path"]) is not None
+    )
+
+
+def _lists_own_workspaces(request: Request) -> bool:
+    return request.method == "GET" and request.scope["path"] in _OWN_WORKSPACES_PATHS
 
 
 def get_user_bearer(request: Request) -> str | None:
@@ -473,14 +641,19 @@ def caller_is_user_principal(claims: dict[str, Any], settings: Settings) -> bool
     if not claims.get("uc_uid"):
         return False
     preferred = claims.get("preferred_username")
-    if isinstance(preferred, str) and preferred.startswith("service-account-"):
+    if isinstance(preferred, str) and preferred.startswith(SERVICE_ACCOUNT_USERNAME_PREFIX):
         return False
-    if claims.get("client_id") or claims.get("clientId"):
+    if claimed_client_ids(claims):
         return False
     return claims.get("azp") not in service_azp_client_ids(settings)
 
 
-def require_scopes(required: Iterable[str]) -> Callable[[Request], AuthContext]:
+def require_scopes(
+    required: Iterable[str], *, allow_removed: bool = False
+) -> Callable[[Request], AuthContext]:
+    """``allow_removed`` is for the invitation-accept route only: it lets a
+    context marked membership_removed through, and the route must then refuse
+    everything but the invitation (TPO-REMOVE-1)."""
     required_set = set(required)
 
     def dependency(request: Request) -> AuthContext:
@@ -489,6 +662,10 @@ def require_scopes(required: Iterable[str]) -> Callable[[Request], AuthContext]:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="not authenticated",
+            )
+        if ctx.membership_removed and not allow_removed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail=MEMBERSHIP_INACTIVE_DETAIL
             )
         if "taxplan:admin" in ctx.scopes:
             return ctx

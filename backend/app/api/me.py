@@ -10,7 +10,12 @@ from app.core.auth import require_scopes
 from app.db.session import get_tenant_db
 from app.models.workspace import Workspace
 from app.schemas.auth import AuthContext, MeResponse, WorkspaceMembership
-from app.services.workspaces import ensure_home_membership, list_my_memberships
+from app.services.workspaces import (
+    ensure_home_membership,
+    list_my_memberships,
+    removed_workspace_ids,
+    subject_keys,
+)
 
 router = APIRouter(tags=["auth"])
 
@@ -43,9 +48,13 @@ async def me(
         for m in memberships
     ]
     # Union the membership ids with the claim-authorized ids so a freshly created
-    # workspace is selectable immediately.
+    # workspace is selectable immediately. A claimed workspace the caller was
+    # removed from is not one they can select (TPO-REMOVE-1).
+    removed = await removed_workspace_ids(
+        subject_keys(ctx.claims), ctx.authorized_workspace_ids
+    )
     authorized: list[UUID] = sorted(
-        set(ctx.authorized_workspace_ids) | {m.workspace_id for m in memberships}
+        (set(ctx.authorized_workspace_ids) - removed) | {m.workspace_id for m in memberships}
     )
     return MeResponse(
         sub=ctx.uc_uid,
