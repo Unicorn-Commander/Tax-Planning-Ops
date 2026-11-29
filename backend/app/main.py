@@ -39,6 +39,7 @@ from app.core.auth import JWTAuthMiddleware
 from app.core.config import get_settings
 from app.db.session import close_db
 from app.integrations.control_plane import log_entitlement_config
+from app.middleware.upload_cap import UploadCapMiddleware
 from app.oauth_discovery import MCPPathCORSMiddleware
 from app.oauth_discovery import router as oauth_discovery_router
 
@@ -63,6 +64,17 @@ def create_app() -> FastAPI:
         redoc_url="/redoc" if docs_enabled else None,
         openapi_url="/openapi.json" if docs_enabled else None,
     )
+    # Middleware nesting (outermost -> innermost) is the REVERSE of the
+    # add_middleware call order (first added runs innermost):
+    #   MCPPathCORSMiddleware -> CORSMiddleware -> JWTAuthMiddleware
+    #     -> UploadCapMiddleware -> routes
+    # The 413 upload gate (TPO-UP-1, R5-2) runs AFTER JWT auth — an
+    # unauthenticated caller must not make the server buffer a body (401 with
+    # zero body bytes read) — but BEFORE the route parses multipart or opens a
+    # tenant database, and INSIDE the CORS middleware so a refused upload
+    # still carries the Access-Control-* headers a browser needs to read it.
+    app.add_middleware(UploadCapMiddleware, cap=settings.MAX_UPLOAD_BYTES)
+    app.add_middleware(JWTAuthMiddleware, settings=settings)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.CORS_ORIGINS,
@@ -79,7 +91,6 @@ def create_app() -> FastAPI:
         ],
         expose_headers=["Mcp-Session-Id"],
     )
-    app.add_middleware(JWTAuthMiddleware, settings=settings)
     # Outermost: MCP preflight and disallowed Origin are answered before auth.
     # Added last so Starlette runs it first.
     app.add_middleware(MCPPathCORSMiddleware)

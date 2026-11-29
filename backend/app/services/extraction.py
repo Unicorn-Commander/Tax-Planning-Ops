@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from typing import Any
 from uuid import UUID
 
@@ -23,6 +24,15 @@ from app.models.tax_year import (
 from app.schemas.extraction import ClientTaxYearCreate, CorrectFieldRequest
 from app.services.audit import append_audit_event
 from app.services.tax_config import resolve_bracket_set, to_engine_config
+
+logger = logging.getLogger("tax_planning_ops.extraction")
+
+_UPLOAD_CHUNK_SIZE = 1024 * 1024
+
+
+class UploadTooLargeError(ValueError):
+    """The uploaded body exceeds MAX_UPLOAD_BYTES (413, not 422)."""
+
 
 FIELD_TO_INPUT = {
     "f1040.line1z_wages": "wages_cents",
@@ -71,9 +81,22 @@ async def upload_return_document(
     upload: UploadFile,
     settings: Settings,
 ) -> ExtractedReturn:
-    blob = await upload.read()
-    if len(blob) > settings.MAX_UPLOAD_BYTES:
-        raise ValueError(f"file exceeds {settings.MAX_UPLOAD_BYTES} bytes")
+    # Read in chunks with a RUNNING cap: an oversize body without a usable
+    # Content-Length is rejected at the first byte over the limit instead of
+    # being fully buffered in memory first (TPO-UP-1).
+    parts: list[bytes] = []
+    size = 0
+    while True:
+        chunk = await upload.read(_UPLOAD_CHUNK_SIZE)
+        if not chunk:
+            break
+        size += len(chunk)
+        if size > settings.MAX_UPLOAD_BYTES:
+            raise UploadTooLargeError(
+                f"file exceeds {settings.MAX_UPLOAD_BYTES} bytes"
+            )
+        parts.append(chunk)
+    blob = b"".join(parts)
     if not blob.startswith(b"%PDF"):
         raise ValueError("uploaded file is not a valid PDF (missing %PDF header)")
     digest = hashlib.sha256(blob).hexdigest()
@@ -108,13 +131,22 @@ async def upload_return_document(
     ocr_payload = await extract_1040(blob, settings)
     seen_keys: set[str] = set()
     if ocr_payload is None:
+        # OCR disabled/not configured: hand-key path, the pre-existing case.
         document.status = "extracted"
         extracted.extraction_status = "needs_review"
         extracted.extraction_raw = {"degraded": True, "reason": "ocr disabled or unavailable"}
         extracted.overall_confidence = 0.0
     else:
-        document.status = "extracted"
-        extracted.extraction_status = "needs_review"
+        degraded = bool(ocr_payload.get("degraded"))
+        page_errors = list(ocr_payload.get("page_errors") or [])
+        if degraded and not ocr_payload.get("fields"):
+            status_out = "failed"
+        elif degraded or page_errors:
+            status_out = "partial"
+        else:
+            status_out = "needs_review"
+        document.status = status_out
+        extracted.extraction_status = status_out
         extracted.ocr_job_id = str(ocr_payload.get("job_id") or "")
         extracted.overall_confidence = float(ocr_payload.get("overall_confidence", 0))
         extracted.extraction_raw = ocr_payload
@@ -131,6 +163,14 @@ async def upload_return_document(
                     status="auto",
                     bbox=field.get("bbox"),
                 )
+            )
+        if status_out != "needs_review":
+            logger.warning(
+                "1040 upload %s for tax year %s: extraction %s%s",
+                extracted.id,
+                client_tax_year_id,
+                status_out,
+                f" (pages failed: {page_errors})" if page_errors else "",
             )
     # Pre-create every canonical line OCR did not return so the advisor can
     # review and hand-key the full return (the degraded path creates all rows).

@@ -60,9 +60,49 @@ interface FieldRow {
 interface ExtractedReturn {
   id: string;
   extraction_status: string;
+  extraction_raw?: Record<string, unknown> | null;
   fields: FieldRow[];
   // [additive] bbox positions in the OCR payload — not yet in the API response
   // TODO(integration: GET /extracted-returns/:id — add bbox array to payload)
+}
+
+/** Extraction failure banner (TPO-SW-1): the API marks a return "failed" or
+ *  "partial" when the OCR/LLM pipeline could not read it; show the advisor the
+ *  reason and the pages that failed instead of a silent review screen. */
+function ExtractionIssueBanner({ extracted }: { extracted: ExtractedReturn }) {
+  if (extracted.extraction_status !== "failed" && extracted.extraction_status !== "partial") {
+    return null;
+  }
+  const raw = (typeof extracted.extraction_raw === "object" && extracted.extraction_raw) || {};
+  const reason = typeof raw.reason === "string" ? raw.reason : "extraction did not complete";
+  const pageErrors = Array.isArray(raw.page_errors)
+    ? (raw.page_errors as number[])
+    : [];
+  const partial = extracted.extraction_status === "partial";
+  return (
+    <div
+      className="mb-4 rounded-[10px] border px-4 py-3"
+      style={{
+        borderColor: "rgba(170,106,28,0.4)",
+        background: "rgba(170,106,28,0.06)",
+      }}
+    >
+      <b className="text-[13px]" style={{ color: "var(--cost)" }}>
+        {partial
+          ? "Extraction incomplete — some pages could not be read."
+          : "Extraction failed — no figures could be read from this return."}
+      </b>
+      <p className="mt-1 text-[12px] text-[var(--g-ink-2)]">{reason}</p>
+      {pageErrors.length > 0 ? (
+        <p className="mt-1 font-mono text-[11px] text-[var(--g-ink-3)]">
+          pages failed: {pageErrors.join(", ")}
+        </p>
+      ) : null}
+      <p className="mt-1 text-[12px] text-[var(--g-ink-2)]">
+        Hand-key the lines below, then confirm the baseline.
+      </p>
+    </div>
+  );
 }
 
 /* ---- field key display map (matches v1 returns page) -------------- */
@@ -395,6 +435,7 @@ export default function ReturnPage() {
 
           {/* RIGHT: extraction rail — confidence-sorted, flagged field expanded */}
           <div className="flex flex-col p-5 gap-0">
+            <ExtractionIssueBanner extracted={extracted} />
 
             {/* Flagged field expanded (lowest confidence first = routes attention) */}
             {flaggedField ? (

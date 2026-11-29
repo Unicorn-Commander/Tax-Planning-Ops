@@ -103,24 +103,51 @@ async def _structure_text(text: str, settings: Settings) -> dict[str, Any] | Non
         max_tokens=900,
         no_think=True,
     )
-    return parsed if isinstance(parsed, dict) else None
+    # R3-3: validate the response shape — must be a dict with at least one
+    # canonical field key, otherwise treat as a failed structuring.
+    if not isinstance(parsed, dict):
+        return None
+    if not any(key in parsed for key in CANONICAL_FIELDS):
+        logger.warning("llm structuring returned no canonical fields")
+        return None
+    return parsed
 
 
-async def _ocr_service_text(images: list[bytes], settings: Settings) -> str:
-    """POST page images to a traditional OCR microservice; concatenate text."""
+async def _ocr_service_text(
+    images: list[bytes], settings: Settings
+) -> tuple[str, list[int]]:
+    """POST page images to a traditional OCR microservice; concatenate text.
+
+    Returns (text, page_errors): the 1-based pages the service rejected, so a
+    partial result can be reported to the advisor instead of looking complete.
+    """
     chunks: list[str] = []
+    page_errors: list[int] = []
     async with httpx.AsyncClient(timeout=settings.LLM_TIMEOUT_SECONDS) as client:
-        for png in images:
+        for i, png in enumerate(images, start=1):
             try:
                 resp = await client.post(
                     settings.OCR_SERVICE_URL.rstrip("/") + "/ocr",
                     files={"file": ("page.png", png, "image/png")},
                 )
                 resp.raise_for_status()
-                chunks.append(str(resp.json().get("text", "")))
+                # R3-3: validate the response shape. A malformed body (not an
+                # object, or a non-string "text") is a page failure with a
+                # reason — never a 500 — and the reason never carries document
+                # content (only the offending type).
+                payload = resp.json()
+                if not isinstance(payload, dict):
+                    raise ValueError(
+                        f"expected a JSON object, got {type(payload).__name__}"
+                    )
+                text = payload.get("text", "")
+                if not isinstance(text, str):
+                    raise ValueError("'text' is not a string")
+                chunks.append(text)
             except (httpx.HTTPError, ValueError) as exc:
-                logger.info("ocr service page failed: %s", exc)
-    return "\n".join(chunks).strip()
+                logger.warning("ocr service page %d failed: %s", i, exc)
+                page_errors.append(i)
+    return "\n".join(chunks).strip(), page_errors
 
 
 async def _vlm_text(images: list[bytes], settings: Settings) -> str:
@@ -153,6 +180,15 @@ async def _vlm_text(images: list[bytes], settings: Settings) -> str:
 
 
 async def extract_1040(pdf_bytes: bytes, settings: Settings) -> dict[str, Any] | None:
+    """Return the OCR payload, or None ONLY when OCR is disabled/not configured.
+
+    A pipeline that was configured but FAILED (gateway down, all OCR pages
+    rejected, structuring produced nothing) returns a payload with
+    ``degraded: True`` + a ``reason`` — and ``page_errors`` listing the 1-based
+    pages the OCR service rejected — so the service layer can mark the return
+    failed/partial and show the advisor what happened instead of a silent
+    "needs_review" that looks like a successful extraction.
+    """
     if not settings.OCR_QWENVL_ENABLED or not llm_enabled(settings):
         return None
 
@@ -160,6 +196,7 @@ async def extract_1040(pdf_bytes: bytes, settings: Settings) -> dict[str, Any] |
     text = _pdf_text(pdf_bytes)
     parsed: dict[str, Any] | None = None
     extractor = ""
+    page_errors: list[int] = []
     if text:
         parsed = await _structure_text(text, settings)
         extractor = f"text-layer+{settings.LLM_OCR_MODEL}"
@@ -168,7 +205,7 @@ async def extract_1040(pdf_bytes: bytes, settings: Settings) -> dict[str, Any] |
     if not parsed:
         images = _render_pages(pdf_bytes, settings.OCR_RENDER_DPI)
         if images and settings.OCR_SERVICE_URL:
-            ocr_text = await _ocr_service_text(images, settings)
+            ocr_text, page_errors = await _ocr_service_text(images, settings)
             if ocr_text:
                 parsed = await _structure_text(ocr_text, settings)
                 extractor = f"ocr-service+{settings.LLM_OCR_MODEL}"
@@ -180,10 +217,42 @@ async def extract_1040(pdf_bytes: bytes, settings: Settings) -> dict[str, Any] |
 
     fields = _to_fields(parsed)
     if not fields:
-        return None
+        # OCR was configured but produced nothing — report the failure so the
+        # return is marked failed instead of silently reading as "extracted".
+        reason = (
+            "llm structuring produced no 1040 fields"
+            if extractor
+            else "no usable pdf text layer and no rendered pages"
+        )
+        if page_errors:
+            reason += f"; ocr service pages failed: {page_errors}"
+        logger.warning(
+            "1040 extraction degraded: %s (profile=%s)", reason, PROFILE
+        )
+        return {
+            "profile": PROFILE,
+            "extractor": extractor,
+            "degraded": True,
+            "reason": reason,
+            "overall_confidence": 0.0,
+            "fields": [],
+            **({"page_errors": page_errors} if page_errors else {}),
+        }
+    # R3-5: if the VLM fallback transcribed the page(s) after the OCR service
+    # failed them, the successful extraction supersedes those page failures —
+    # the status is then complete. Keep page_errors only when no tier read the
+    # page (handled above: the no-fields branch returns the page_errors).
+    if extractor.startswith("vlm("):
+        page_errors = []
+    elif page_errors:
+        logger.warning(
+            "1040 extraction partial: %d page(s) failed: %s (profile=%s)",
+            len(page_errors), page_errors, PROFILE,
+        )
     return {
         "profile": PROFILE,
         "extractor": extractor,
         "overall_confidence": 0.9,
         "fields": fields,
+        **({"page_errors": page_errors} if page_errors else {}),
     }
