@@ -103,7 +103,14 @@ async def _structure_text(text: str, settings: Settings) -> dict[str, Any] | Non
         max_tokens=900,
         no_think=True,
     )
-    return parsed if isinstance(parsed, dict) else None
+    # R3-3: validate the response shape — must be a dict with at least one
+    # canonical field key, otherwise treat as a failed structuring.
+    if not isinstance(parsed, dict):
+        return None
+    if not any(key in parsed for key in CANONICAL_FIELDS):
+        logger.warning("llm structuring returned no canonical fields")
+        return None
+    return parsed
 
 
 async def _ocr_service_text(
@@ -219,7 +226,11 @@ async def extract_1040(pdf_bytes: bytes, settings: Settings) -> dict[str, Any] |
             "fields": [],
             **({"page_errors": page_errors} if page_errors else {}),
         }
-    if page_errors:
+    # R3-5: if the VLM fallback succeeded (extractor contains "vlm"), clear
+    # page_errors — the successful extraction supersedes the failed OCR pages.
+    if "vlm" in extractor:
+        page_errors = []
+    elif page_errors:
         logger.warning(
             "1040 extraction partial: %d page(s) failed: %s (profile=%s)",
             len(page_errors), page_errors, PROFILE,
