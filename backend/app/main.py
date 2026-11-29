@@ -39,7 +39,7 @@ from app.core.auth import JWTAuthMiddleware
 from app.core.config import get_settings
 from app.db.session import close_db
 from app.integrations.control_plane import log_entitlement_config
-from app.middleware.upload_cap import create_upload_cap_middleware
+from app.middleware.upload_cap import UploadCapMiddleware
 from app.oauth_discovery import MCPPathCORSMiddleware
 from app.oauth_discovery import router as oauth_discovery_router
 
@@ -64,6 +64,15 @@ def create_app() -> FastAPI:
         redoc_url="/redoc" if docs_enabled else None,
         openapi_url="/openapi.json" if docs_enabled else None,
     )
+    # Middleware nesting (outermost -> innermost) is the REVERSE of the
+    # add_middleware call order (first added runs innermost):
+    #   MCPPathCORSMiddleware -> CORSMiddleware -> UploadCapMiddleware
+    #     -> JWTAuthMiddleware -> routes
+    # The 413 upload gate (TPO-UP-1) therefore runs BEFORE auth reads a
+    # database, but INSIDE the CORS middleware so a refused upload still
+    # carries the Access-Control-* headers a browser needs to read the 413.
+    app.add_middleware(JWTAuthMiddleware, settings=settings)
+    app.add_middleware(UploadCapMiddleware, cap=settings.MAX_UPLOAD_BYTES)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.CORS_ORIGINS,
@@ -80,10 +89,8 @@ def create_app() -> FastAPI:
         ],
         expose_headers=["Mcp-Session-Id"],
     )
-    app.add_middleware(JWTAuthMiddleware, settings=settings)
     # Outermost: MCP preflight and disallowed Origin are answered before auth.
-    # Added last so Starlette runs it first. (The 413 upload gate is a pure
-    # ASGI wrapper applied above; it sits outside every BaseHTTPMiddleware.)
+    # Added last so Starlette runs it first.
     app.add_middleware(MCPPathCORSMiddleware)
     # Public OAuth metadata. JWTAuthMiddleware skips this prefix.
     app.include_router(oauth_discovery_router)
@@ -129,11 +136,7 @@ def create_app() -> FastAPI:
     # C-corp / 1120 standalone planning view (federal + state corp tax, AET,
     # double-tax, salary/dividend optimization).
     app.include_router(corporate_router, prefix="/api/v1")
-    # Outermost: the 413 gate for the 1040 upload refuses oversize bodies
-    # (declared or chunked) before auth, before multipart parsing and before
-    # the tenant database dependency ever run (TPO-UP-1). Wrapped LAST so it
-    # sits outside every BaseHTTPMiddleware above.
-    return create_upload_cap_middleware(app, cap=settings.MAX_UPLOAD_BYTES)
+    return app
 
 
 app = create_app()
