@@ -13,7 +13,9 @@ that already passed auth), scoped to the upload route and method only:
     refused from the headers, the body is never read;
   * whatever the header says, received bytes are ALWAYS counted against the
     same limit (R5-1): a short declared length with a longer streamed body
-    still gets 413 before the app runs.
+    still gets 413 before the app runs;
+  * the route match works with and without root_path and with a trailing
+    slash (R5-3).
 
 Probes count multipart parses and tenant-db dependency calls: both are ZERO on
 a refused request (declared and chunked). The chunked test really streams more
@@ -89,8 +91,10 @@ def _scope(
     extra_headers: list[tuple[bytes, bytes]],
     *,
     authenticated: bool = True,
+    root_path: str = "",
+    path: str | None = None,
 ) -> dict[str, Any]:
-    path = upload_path()
+    full_path = path if path is not None else root_path + upload_path()
     headers: list[tuple[bytes, bytes]] = []
     if authenticated:
         headers.append((b"authorization", b"Bearer fictional-mcp-bearer"))
@@ -102,10 +106,10 @@ def _scope(
         "http_version": "1.1",
         "method": "POST",
         "scheme": "https",
-        "path": path,
-        "raw_path": path.encode("latin-1"),
+        "path": full_path,
+        "raw_path": full_path.encode("latin-1"),
         "query_string": b"",
-        "root_path": "",
+        "root_path": root_path,
         "headers": headers,
         "client": ("127.0.0.1", 54321),
         "server": ("127.0.0.1", 8000),
@@ -458,6 +462,37 @@ def test_authenticated_oversize_413_keeps_cors_and_zero_work(
     status, headers = asyncio.run(go())
     assert status == 413
     assert headers.get(b"access-control-allow-origin") == b"http://localhost:3000"
+    assert probes.multipart_parses == 0
+    assert probes.db_dep_calls == 0
+
+
+def test_gate_matches_root_path_and_trailing_slash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5-3: the route match works with and without root_path in the scope
+    path, and with a trailing slash: every variant gets the gate's 413."""
+    probes = _Probes()
+    app = _raw_gated_app(monkeypatch, probes)
+    declared = [(b"content-length", str(30 * 1024 * 1024).encode("latin-1"))]
+
+    async def go() -> list[int]:
+        statuses = []
+        variants = [
+            _scope(declared, root_path="/tenant"),  # path carries root_path
+            _scope(declared, root_path="/tenant", path=upload_path()),  # and not
+            _scope(declared, path=upload_path() + "/"),  # trailing slash
+        ]
+        for scope in variants:
+
+            async def receive() -> Message:
+                return {"type": "http.request", "body": SMALL_BODY, "more_body": False}
+
+            status, _ = await _drive(app, scope, receive)
+            statuses.append(status)
+        return statuses
+
+    statuses = asyncio.run(go())
+    assert statuses == [413, 413, 413], statuses
     assert probes.multipart_parses == 0
     assert probes.db_dep_calls == 0
 

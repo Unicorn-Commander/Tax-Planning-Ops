@@ -6,7 +6,7 @@ caller must not be able to make the server buffer a body) and INSIDE the CORS
 middleware (a refused upload still carries the Access-Control-* headers). It
 is therefore a pure ASGI middleware (no BaseHTTPMiddleware) nested
 CORS -> JWTAuth -> UploadCap -> routes, scoped to the one upload route and
-method:
+method (matched with and without ``root_path`` and with a trailing slash):
 
   * a Content-Length header that is negative, non-numeric or duplicated with
     different values is a 400 (same JSON error shape as the route);
@@ -87,13 +87,20 @@ class UploadCapMiddleware:
 
     @staticmethod
     def _is_upload_route(scope: Scope) -> bool:
+        if scope.get("type") != "http" or scope.get("method") != "POST":
+            return False
+        root = scope.get("root_path") or ""
         path = scope.get("path", "")
-        return (
-            scope.get("type") == "http"
-            and scope.get("method") == "POST"
-            and path.startswith(_UPLOAD_PREFIX)
-            and path.endswith(_UPLOAD_SUFFIX)
-        )
+        # Match with and without root_path (servers differ on whether the
+        # scope path already carries it) and with a trailing slash.
+        candidates = [path]
+        if root and path.startswith(root):
+            candidates.append(path[len(root) :])
+        for candidate in candidates:
+            candidate = candidate.rstrip("/")
+            if candidate.startswith(_UPLOAD_PREFIX) and candidate.endswith(_UPLOAD_SUFFIX):
+                return True
+        return False
 
     async def _respond(self, status: int, body: bytes, send: Send) -> None:
         try:
