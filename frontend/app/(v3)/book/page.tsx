@@ -18,9 +18,10 @@
 //
 // Per-surface integration TODO: frontend/INTEGRATION-TODO.02.md
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import Link from "next/link";
+import { Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import api from "@/lib/api";
+import { NewClientDialog } from "@/components/new-client-dialog";
 import { centsToUSD } from "@/lib/format";
 import { pickBracketSet } from "@/lib/brackets";
 import { useAction } from "@/lib/useAction";
@@ -263,7 +264,10 @@ function categorizeStrategy(name: string, category: string): StrategyKind {
 }
 
 /* ================================================================== */
-export default function BookPage() {
+function BookInner() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const [newOpen, setNewOpen] = useState(false);
   const [scan, setScan] = useState<ScanRow[] | null>(null);
   const [clients, setClients] = useState<ClientRow[] | null>(null);
   const [overviews, setOverviews] = useState<Record<string, Overview>>({});
@@ -292,6 +296,16 @@ export default function BookPage() {
       .then((r) => { setMatrix(r.data); setMatrixError(false); })
       .catch(() => { setMatrix(null); setMatrixError(true); });
   }, []);
+
+  /* ---- a direct visit to /c/new (or /c/new/*) lands here with ?new=1: open
+     the create-client dialog once, then drop the flag so closing or refreshing
+     stays on the book instead of reopening it. ---- */
+  useEffect(() => {
+    if (searchParams.get("new") === "1") {
+      setNewOpen(true);
+      router.replace("/book", { scroll: false });
+    }
+  }, [searchParams, router]);
 
   /* ---- per-client overview fetch (fan-out as scan lands) ---- */
   useEffect(() => {
@@ -395,9 +409,13 @@ export default function BookPage() {
             {loading ? "loading…" : `${rankedIds.length} file${rankedIds.length === 1 ? "" : "s"} · re-ranked by what the engines can still recover`}
           </Annotation>
         </div>
-        <Link href="/c/new/return" className="btn btn-ink ml-auto text-[13px]">
-          ＋ New client · drop a 1040
-        </Link>
+        <button
+          type="button"
+          onClick={() => setNewOpen(true)}
+          className="btn btn-ink ml-auto text-[13px]"
+        >
+          ＋ New client
+        </button>
         {/* view toggle */}
         <div
           className="inline-flex overflow-hidden rounded-[10px] border border-[var(--g-hairline)] text-[12px] font-semibold"
@@ -485,7 +503,7 @@ export default function BookPage() {
               ) : rankedIds.length === 0 ? (
                 <tr>
                   <td colSpan={8}>
-                    <EmptyBook />
+                    <EmptyBook onNewClient={() => setNewOpen(true)} />
                   </td>
                 </tr>
               ) : (
@@ -687,7 +705,26 @@ export default function BookPage() {
       <div className="mt-7">
         <Omnibar placeholder="Ask the strategist about the book — or ⌘K for actions…" />
       </div>
+
+      <NewClientDialog open={newOpen} onClose={() => setNewOpen(false)} />
     </div>
+  );
+}
+
+// useSearchParams (for the ?new=1 create-client hand-off) must sit inside a
+// Suspense boundary in Next 15; the fallback mirrors the book's loading frame.
+export default function BookPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="wrap py-7">
+          <div className="skeleton h-8 w-48 rounded-[10px]" />
+          <div className="skeleton mt-5 h-[320px] w-full rounded-[14px]" />
+        </div>
+      }
+    >
+      <BookInner />
+    </Suspense>
   );
 }
 
@@ -930,7 +967,7 @@ function RollupNum({ value, label }: { value: ReactNode; label: string }) {
   );
 }
 
-function EmptyBook() {
+function EmptyBook({ onNewClient }: { onNewClient: () => void }) {
   // Same loader as Settings → "Load sample data": POST /demo/load creates the
   // caller's "Sample Firm (demo)" workspace (idempotent if it already exists).
   const load = useAction(async () => {
@@ -941,12 +978,12 @@ function EmptyBook() {
     <div className="px-6 py-12 text-center">
       <p className="text-[15px] font-semibold text-[var(--g-ink)]">No clients in the book yet</p>
       <p className="mt-1 text-[13px] text-[var(--g-ink-3)]">
-        Drop a 1040 to add your first client, or explore the demo book.
+        Add your first client, then drop their 1040, or explore the demo book.
       </p>
       <div className="mt-4 flex justify-center gap-3">
-        <Link href="/c/new/return" className="btn btn-ink text-[13px]">
-          Drop a 1040
-        </Link>
+        <button type="button" className="btn btn-ink text-[13px]" onClick={onNewClient}>
+          ＋ New client
+        </button>
         <button
           type="button"
           className="btn btn-ghost text-[13px]"

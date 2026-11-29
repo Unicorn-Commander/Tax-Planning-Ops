@@ -117,6 +117,7 @@ const Q_NODES = [
 ];
 export default function DeskPage() {
   const [clients, setClients] = useState<ClientRow[] | null>(null);
+  const [clientsFailed, setClientsFailed] = useState(false);
   const [scanOrder, setScanOrder] = useState<string[] | null>(null);
   const [overviews, setOverviews] = useState<Record<string, Overview>>({});
   const [sets, setSets] = useState<BracketSet[]>([]);
@@ -125,7 +126,7 @@ export default function DeskPage() {
   // [live] duty band roster (null = loading; [] = empty/unavailable → honest empty state)
   const [duty, setDuty] = useState<RegistryAgent[] | null>(null);
 
-  useEffect(() => { api.get("/clients").then((r) => setClients(Array.isArray(r.data) ? r.data : (r.data?.clients ?? []))).catch(() => setClients([])); }, []);
+  useEffect(() => { api.get("/clients").then((r) => setClients(Array.isArray(r.data) ? r.data : (r.data?.clients ?? []))).catch(() => { setClients([]); setClientsFailed(true); }); }, []);
   // [live] agent registry — the duty band's presence + last activity
   useEffect(() => { api.get<{ agents: RegistryAgent[] }>("/agents/registry").then((r) => setDuty(Array.isArray(r.data?.agents) ? r.data.agents : [])).catch(() => setDuty([])); }, []);
   useEffect(() => { api.get("/admin/tax-bracket-sets").then((r) => setSets(r.data)).catch(() => setSets([])); }, []);
@@ -263,6 +264,16 @@ export default function DeskPage() {
           <span>signed <Money cents={signedTotal} tone="seal" /></span>
           <span>your sign-off <b className="text-[var(--g-ink)]">{queue.length}</b></span>
         </div>
+        {/* Confirmed-empty book (a failed /clients call never counts): one quiet
+            line, no redirect, no flash. */}
+        {clients !== null && !clientsFailed && clients.length === 0 ? (
+          <p className="mt-3 text-[13px] text-[var(--g-ink-3)]">
+            Your book is empty.{" "}
+            <Link href="/book?new=1" className="font-semibold text-[var(--g-ink)] underline underline-offset-2">Add your first client</Link>
+            {" · "}
+            <Link href="/start" className="underline underline-offset-2">See where to start</Link>
+          </p>
+        ) : null}
       </section>
 
       {/* season strip */}
