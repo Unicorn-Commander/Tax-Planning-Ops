@@ -41,6 +41,17 @@ router = APIRouter(tags=["mcp"])
 # Protocol version we implement; echoed back if the client doesn't pin one.
 _PROTOCOL_VERSION = "2025-06-18"
 
+# TPO-UP-1 (MCP door): this door proxies JSON-RPC over one JSON body, so it
+# cannot carry a multipart file. ``upload_return_document`` stays listed (the
+# model still discovers where document ingestion lives) but answers with the
+# REST route instead of failing obscurely at the loopback API.
+_UPLOAD_TOOL_NAME = "upload_return_document"
+_UPLOAD_VIA_REST_MESSAGE = (
+    "this MCP door is JSON-only and cannot carry a multipart file; "
+    "upload the file with the REST endpoint "
+    "POST /api/v1/client-tax-years/{id}/documents/form-1040"
+)
+
 # JSON-RPC 2.0 standard error codes.
 _PARSE_ERROR = -32700
 _INVALID_REQUEST = -32600
@@ -87,6 +98,12 @@ async def _handle_tools_call(request: Request, params: dict[str, Any]) -> dict[s
     if tool is None:
         return {
             "content": [{"type": "text", "text": f"unknown tool: {name}"}],
+            "isError": True,
+        }
+
+    if name == _UPLOAD_TOOL_NAME:
+        return {
+            "content": [{"type": "text", "text": _UPLOAD_VIA_REST_MESSAGE}],
             "isError": True,
         }
 
