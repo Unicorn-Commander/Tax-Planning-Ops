@@ -14,9 +14,10 @@ from app.services.engagement import get_branding, get_engagement, upsert_engagem
 router = APIRouter(tags=["engagement"])
 
 
+# Read by advisor pages memo/page.tsx and present/page.tsx, so advisor-level on purpose.
 @router.get("/admin/branding", response_model=BrandingOut | None)
 async def get_admin_branding(
-    _ctx: AuthContext = Depends(require_scopes(("taxplan:admin",))),
+    _ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
     db: AsyncSession = Depends(get_tenant_db),
 ) -> BrandingOut | None:
     """The firm letterhead (name, logo, color, signature) read straight from the
@@ -28,10 +29,11 @@ async def get_admin_branding(
     return BrandingOut.model_validate(branding) if branding is not None else None
 
 
+# Read by advisor pages memo/page.tsx and present/page.tsx, so advisor-level on purpose.
 @router.get("/admin/engagements/{client_id}/fee", response_model=EngagementOut | None)
 async def get_engagement_fee(
     client_id: UUID,
-    _ctx: AuthContext = Depends(require_scopes(("taxplan:admin",))),
+    _ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
     db: AsyncSession = Depends(get_tenant_db),
 ) -> EngagementOut | None:
     """The client's advisory-fee engagement. Returns 200 with a ``null`` body

@@ -1,15 +1,16 @@
-"""TPO-ADMIN-SCOPE: the /admin branding and fee routes require taxplan:admin.
+"""TPO-ADMIN-SCOPE: the /admin fee write requires taxplan:admin; the reads stay advisor.
 
-GET /api/v1/admin/branding and GET/PUT /api/v1/admin/engagements/{client_id}/fee
-sat under /admin but only required taxplan:advisor, so ANY advisor (including
-invited members) could read the firm letterhead and write client advisory
-fees. They now require the same admin scope the other admin-guarded writes
-use (pattern copied from app/api/admin.py:28, put_tax_bracket_set).
+GET /api/v1/admin/branding and GET /api/v1/admin/engagements/{client_id}/fee are
+read by advisor-facing pages (memo/page.tsx and present/page.tsx), so they stay
+at taxplan:advisor on purpose. Only the write, PUT
+/api/v1/admin/engagements/{client_id}/fee, is guarded with the same admin scope
+the other admin-guarded writes use (pattern copied from app/api/admin.py:28,
+put_tax_bracket_set); no frontend caller PUTs it.
 
 Tests drive the production app with only the tenant-DB dependency overridden
-and the bearer verifier pinned to advisor-only vs admin claims: an advisor
-without the admin scope gets 403 on each of the three, an admin gets 200.
-No database, no network; all subjects and hosts are fictional.
+and the bearer verifier pinned to advisor-only vs admin claims: an advisor gets
+200 on both GETs but 403 on the PUT; an admin gets 200 on the PUT. No database,
+no network; all subjects and hosts are fictional.
 """
 from __future__ import annotations
 
@@ -99,17 +100,19 @@ def _app(monkeypatch: pytest.MonkeyPatch, *, admin: bool) -> TestClient:
     return TestClient(app, raise_server_exceptions=False)
 
 
-@pytest.mark.parametrize("admin", [False, True])
-def test_branding_and_fee_routes_require_admin_scope(
-    monkeypatch: pytest.MonkeyPatch, admin: bool
+def test_advisor_reads_fee_routes_but_cannot_write(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Advisor without the admin scope: 403 on all three routes. Admin: 200."""
-    client = _app(monkeypatch, admin=admin)
-    expected = 200 if admin else 403
+    """Advisor: 200 on both GETs (advisor pages), 403 on the fee PUT."""
+    client = _app(monkeypatch, admin=False)
+    assert client.get(BRANDING_URL, headers=AUTH).status_code == 200
+    assert client.get(FEE_URL, headers=AUTH).status_code == 200
+    assert client.put(FEE_URL, headers=AUTH, json={"fee_cents": 250_000}).status_code == 403
 
-    assert client.get(BRANDING_URL, headers=AUTH).status_code == expected
-    assert client.get(FEE_URL, headers=AUTH).status_code == expected
+
+def test_admin_can_write_fee(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Admin: 200 on the fee PUT, value recorded verbatim."""
+    client = _app(monkeypatch, admin=True)
     put = client.put(FEE_URL, headers=AUTH, json={"fee_cents": 250_000})
-    assert put.status_code == expected
-    if admin:
-        assert put.json()["fee_cents"] == 250_000
+    assert put.status_code == 200
+    assert put.json()["fee_cents"] == 250_000
