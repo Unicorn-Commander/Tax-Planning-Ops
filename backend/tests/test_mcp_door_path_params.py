@@ -54,17 +54,40 @@ PROBE_LIST = (
 )
 
 
-@pytest.fixture(name="stdio_server")
-def stdio_server_fixture() -> Any:
-    """Import the canonical stdio server from <repo>/mcp, restoring sys.path
-    on teardown (no permanent sys.path mutation from a backend test)."""
+def _stdio_server_module() -> Any:
+    """Generator: import the canonical stdio server from <repo>/mcp; on
+    teardown restore sys.path AND drop the top-level 'server' module from
+    sys.modules (TPO-28-P3: a leftover 'server' module leaks into every later
+    test in the same pytest process, e.g. one run together with
+    mcp/test_server.py)."""
     repo_root = Path(__file__).resolve().parents[2]
     mcp_dir = str(repo_root / "mcp")
+    previous = sys.modules.pop("server", None)
     sys.path.insert(0, mcp_dir)
     try:
-        return importlib.import_module("server")
+        yield importlib.import_module("server")
     finally:
         sys.path.remove(mcp_dir)
+        sys.modules.pop("server", None)
+        if previous is not None:
+            sys.modules["server"] = previous
+
+
+@pytest.fixture(name="stdio_server")
+def stdio_server_fixture() -> Any:
+    yield from _stdio_server_module()
+
+
+def test_stdio_server_fixture_leaves_no_server_module() -> None:
+    """TPO-28-P3: after the fixture's teardown, no top-level 'server' module
+    remains in sys.modules (and one that was there before is restored)."""
+    before = sys.modules.get("server")
+    gen = _stdio_server_module()
+    module = next(gen)
+    assert module is not None and sys.modules.get("server") is module
+    with pytest.raises(StopIteration):
+        next(gen)
+    assert sys.modules.get("server") is before
 
 
 def _app(
