@@ -153,7 +153,7 @@ def _state_error_redirect(settings: Settings) -> RedirectResponse:
         )
     }
     return RedirectResponse(
-        f"{settings.FRONTEND_URL.rstrip('/')}/?auth_error=state",
+        f"{settings.FRONTEND_URL.rstrip('/')}/auth/login?auth_error=state",
         status_code=status.HTTP_302_FOUND,
         headers=headers,
     )
@@ -168,7 +168,7 @@ def _state_error_redirect_keep_cookie(settings: Settings) -> RedirectResponse:
     cookie is cleared only after it is consumed (success) or when the state is
     expired or unknown (nothing legitimate remains to protect)."""
     return RedirectResponse(
-        f"{settings.FRONTEND_URL.rstrip('/')}/?auth_error=state",
+        f"{settings.FRONTEND_URL.rstrip('/')}/auth/login?auth_error=state",
         status_code=status.HTTP_302_FOUND,
     )
 
