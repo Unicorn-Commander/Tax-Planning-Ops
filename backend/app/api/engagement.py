@@ -16,7 +16,7 @@ router = APIRouter(tags=["engagement"])
 
 @router.get("/admin/branding", response_model=BrandingOut | None)
 async def get_admin_branding(
-    _ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
+    _ctx: AuthContext = Depends(require_scopes(("taxplan:admin",))),
     db: AsyncSession = Depends(get_tenant_db),
 ) -> BrandingOut | None:
     """The firm letterhead (name, logo, color, signature) read straight from the
@@ -31,7 +31,7 @@ async def get_admin_branding(
 @router.get("/admin/engagements/{client_id}/fee", response_model=EngagementOut | None)
 async def get_engagement_fee(
     client_id: UUID,
-    _ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
+    _ctx: AuthContext = Depends(require_scopes(("taxplan:admin",))),
     db: AsyncSession = Depends(get_tenant_db),
 ) -> EngagementOut | None:
     """The client's advisory-fee engagement. Returns 200 with a ``null`` body
@@ -45,7 +45,7 @@ async def get_engagement_fee(
 async def put_engagement_fee(
     client_id: UUID,
     payload: FeeIn,
-    ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
+    ctx: AuthContext = Depends(require_scopes(("taxplan:admin",))),
     db: AsyncSession = Depends(get_tenant_db),
 ) -> EngagementOut:
     """Set (create or update) the client's advisory fee. ``fee_cents`` is the
