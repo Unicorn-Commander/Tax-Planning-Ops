@@ -29,7 +29,9 @@ from tests.helpers.oauth_state import (
 )
 
 COOKIE = "tpo_oauth_state"  # plain name: FRONTEND is http://localhost (see helpers)
-AUTH_ERROR = f"{FRONTEND}/?auth_error=state"
+# TPO-27-P3b-FU: the notice lives on the sign-in page (/auth/login), so the
+# error redirect must land there, not on '/' (the root resolver drops the query).
+AUTH_ERROR = f"{FRONTEND}/auth/login?auth_error=state"
 
 
 def _assert_error_redirect(response: Any, stub: StubTokenClient) -> None:
@@ -121,6 +123,31 @@ def test_mismatched_state_cookie_is_refused_without_exchange(
     assert response.headers.get("set-cookie", "") == ""
     # The victim's stored state must be untouched (they can log in again).
     assert "victim-state" in memory_store.records
+
+
+def test_state_mismatch_lands_on_sign_in_page_with_auth_error(
+    stub_client: StubTokenClient, memory_store
+) -> None:
+    """TPO-27-P3b-FU: a state mismatch must redirect to the sign-in page path
+    the frontend uses to render the expired-sign-in notice (/auth/login), and
+    carry auth_error=state. Landing on '/' instead drops the query in the root
+    resolver, so the user never sees the notice."""
+    from urllib.parse import parse_qs, urlparse
+
+    memory_store.add("victim-state", "victim-verifier")
+    response = run(
+        keycloak_callback(
+            request=StateRequest(cookies={COOKIE: "victim-state"}),
+            code="attacker-code",
+            state="attacker-state",
+            settings=make_settings(),
+        )
+    )
+    assert response.status_code == 302
+    parsed = urlparse(response.headers["location"])
+    assert parsed.path == "/auth/login"
+    assert parse_qs(parsed.query).get("auth_error") == ["state"]
+    assert stub_client.calls == []
 
 
 def test_no_code_keycloak_error_redirect_is_refused_not_422(
