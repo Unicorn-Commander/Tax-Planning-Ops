@@ -82,5 +82,5 @@ jobs:
       # so the SSO hash tests under app/auth/ were silently skipped. List the
       # SSO test by explicit path so CI really runs the parse/strip logic.
       - name: node:test frontend unit tests
-        run: node --experimental-strip-types --test lib/*.test.mjs app/auth/sso-callback-lib.test.mjs
+        run: node --experimental-strip-types --test lib/*.test.mjs app/auth/sso-callback-lib.test.mjs app/auth/login-notice-lib.test.mjs
       - run: npm run build
