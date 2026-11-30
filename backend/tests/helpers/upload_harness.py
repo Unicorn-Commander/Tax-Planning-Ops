@@ -25,7 +25,7 @@ import pytest
 from app.core.config import get_settings
 from app.integrations.garage import StoredBlob
 from app.main import create_app
-from app.models.tax_year import ExtractedField, ExtractedReturn
+from app.models.tax_year import ClientTaxYear, ExtractedField, ExtractedReturn
 
 MAX_UPLOAD_BYTES = 25_000_000  # backend/app/core/config.py default
 # The standalone verifier mints claims for this managed workspace.
@@ -64,9 +64,26 @@ class FakeSession:
 
     def __init__(self) -> None:
         self._added: list[Any] = []
+        self._parent: Any = None
 
     def add(self, obj: Any) -> None:
         self._added.append(obj)
+
+    async def get(self, model: Any, pk: Any) -> Any:
+        """TPO-FK-1: the upload path's service now does an RLS-scoped parent
+        lookup (``db.get(ClientTaxYear, ...)``) before the child insert. In
+        this DB-less harness the "parent" is the in-memory row the caller is
+        about to touch, so answer it from ``self._added`` when present and
+        otherwise return a minimal stub (the upload flow only needs the
+        lookup to succeed so the FK guard does not fire)."""
+        if model is ClientTaxYear:
+            for obj in self._added:
+                if isinstance(obj, ClientTaxYear) and obj.id == pk:
+                    return obj
+            if self._parent is None:
+                self._parent = ClientTaxYear(id=pk)
+            return self._parent
+        return None
 
     async def flush(self) -> None:
         for obj in self._added:

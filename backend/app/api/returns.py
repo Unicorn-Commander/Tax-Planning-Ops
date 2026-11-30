@@ -39,7 +39,10 @@ async def post_client_tax_year(
     ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
     db: AsyncSession = Depends(get_tenant_db),
 ) -> ClientTaxYear:
-    return await create_tax_year(db, ctx.workspace_id, payload)
+    try:
+        return await create_tax_year(db, ctx.workspace_id, payload)
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
 @router.post(
@@ -75,6 +78,8 @@ async def post_form1040_document(
             upload=file,
             settings=settings,
         )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except UploadTooLargeError as exc:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=str(exc)

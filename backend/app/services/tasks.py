@@ -70,9 +70,15 @@ async def create_task(
             due_date = datetime(resolved.year, resolved.month, resolved.day, tzinfo=UTC)
 
     amount_cents = payload.amount_cents
-    if amount_cents is None and payload.client_strategy_id is not None:
+    if payload.client_strategy_id is not None:
+        # TPO-FK-1: a parent id from another workspace is refused (404) before
+        # the child insert, UNCONDITIONALLY (not only when inheriting the
+        # amount). Postgres FK checks bypass RLS, so a foreign strategy id
+        # would otherwise be accepted.
         strategy = await db.get(ClientStrategy, payload.client_strategy_id)
-        if strategy is not None:
+        if strategy is None:
+            raise LookupError("strategy not found")
+        if amount_cents is None:
             amount_cents = strategy.amount_cents
 
     task = ImplementationTask(

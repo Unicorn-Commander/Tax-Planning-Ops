@@ -69,6 +69,13 @@ async def create_entity(
     that AO workspace (confused-deputy guard; raises PermissionError
     otherwise). A service/M2M principal is refused before AO is called. The
     caller's bearer is never stored."""
+    # TPO-FK-1: a parent id from another workspace is refused (404) before the
+    # child insert. Postgres FK checks bypass RLS, so a foreign tax-year id
+    # would otherwise be accepted.
+    tax_year = await db.get(ClientTaxYear, client_tax_year_id)
+    if tax_year is None:
+        raise LookupError("tax year not found")
+
     if payload.accounting_ops_workspace_id is not None:
         verified = await verify_caller_workspace_access(
             settings,
