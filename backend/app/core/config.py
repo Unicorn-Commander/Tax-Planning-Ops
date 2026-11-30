@@ -65,7 +65,10 @@ class Settings(BaseSettings):
     STANDALONE_USER_ID: str = "standalone-user"
 
     CORS_ORIGINS: list[str] = ["http://localhost:3000"]
-    ENTITLEMENT_CHECK_ENABLED: bool = False
+    # TPO-WH-1: default ON. An unset env must not silently skip the
+    # Ops-Center plan check; an explicit ENTITLEMENT_CHECK_ENABLED=false
+    # still turns it off.
+    ENTITLEMENT_CHECK_ENABLED: bool = True
     # Ops-Center origin (no path) that answers the tax_ops_access entitlement
     # for the caller's own bearer. Set per ring at release; no default, so a
     # dogfood ring never asks production. Empty with the check on = refuse all.

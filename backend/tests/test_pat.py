@@ -237,7 +237,9 @@ def _make_middleware(monkeypatch, pat_row: PATRow | None):
 
     monkeypatch.setattr(authmod, "membership_is_removed", _removed)
 
-    settings = Settings()  # ENTITLEMENT_CHECK_ENABLED defaults False -> entitled
+    # TPO-WH-1: the code default is now True; this middleware test wants the
+    # check off, so set it explicitly instead of relying on the old default.
+    settings = Settings(ENTITLEMENT_CHECK_ENABLED=False)
     return authmod.JWTAuthMiddleware(
         app=lambda *a, **k: None, settings=settings, verifier=_StubVerifier()
     )
