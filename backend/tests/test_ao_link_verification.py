@@ -214,8 +214,16 @@ class _FakeDb:
         self.flushed = False
 
     async def get(self, model: Any, pk: Any) -> Any:
-        del pk
-        return self.rows.get(model)
+        row = self.rows.get(model)
+        if row is not None:
+            return row
+        # TPO-FK-1: the entity route does an RLS-scoped parent lookup
+        # (``db.get(ClientTaxYear, ...)``) before the AO verify, so a fake
+        # db with no rows must still answer it (the test asserts the 403,
+        # which fires after the lookup).
+        if model is ClientTaxYear:
+            return SimpleNamespace(id=pk)
+        return None
 
     async def flush(self) -> None:
         self.flushed = True

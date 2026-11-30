@@ -173,28 +173,48 @@ async def seed() -> tuple[dict[str, UUID], dict[str, UUID]]:
     the NOBYPASSRLS runtime role; the session GUC is the RLS scope), then wipe
     any rows a previous pytest run left behind in the shared CI database."""
     await _require_dsn()
-    engine = _test_engine()
-    maker = _test_session_maker(engine)
     a: dict[str, UUID] = {}
     b: dict[str, UUID] = {}
-    session = maker()
+    # Loop-LOCAL engines (see _test_engine): a fixture-scope async fixture is
+    # re-entered from a fresh event loop per test, and a session whose
+    # connection was created on an earlier loop deadlocks when the ORM
+    # re-executes a statement on the new loop.
+    wipe_engine = _test_engine()
+    seed_engine = _test_engine()
+    wipe_session = _test_session_maker(wipe_engine)()
+    try:
+        # The wipe runs as the app role with a GUC on EACH workspace: the
+        # migration role is a SUPERUSER in CI and sees every RLS row, so an
+        # owner-role DELETE would match nothing. It uses its OWN connection,
+        # because workspaces's cmd=ALL self-isolation policy would block the
+        # seed's re-insert of A's workspaces row once this connection's GUC
+        # has been set to B. workspaces has no app-role DELETE policy, so the
+        # (idempotent) workspaces rows are left alone.
+        for ws in (WS_A, WS_B):
+            await bind_session_context(wipe_session, ws, UC)
+            for table in (
+                "client_planning_profile",
+                "business_entity",
+                "implementation_task",
+                "realized_outcome",
+                "extracted_return",
+                "client_tax_year",
+                "client_strategy",
+                "client",
+            ):
+                # table names come from the literal tuple above, never input.
+                await wipe_session.execute(
+                    text(f"DELETE FROM {table} WHERE workspace_id IN (:a, :b)"),  # noqa: S608
+                    {"a": WS_A, "b": WS_B},
+                )
+        await wipe_session.commit()
+    finally:
+        await wipe_session.close()
+        await wipe_engine.dispose()
+
+    session = _test_session_maker(seed_engine)()
     try:
         await bind_session_context(session, WS_A, UC)
-        for table in (
-            "client_planning_profile",
-            "business_entity",
-            "implementation_task",
-            "realized_outcome",
-            "extracted_return",
-            "client_tax_year",
-            "client_strategy",
-            "client",
-        ):
-            # table names come from the literal tuple above, never input.
-            await session.execute(
-                text(f"DELETE FROM {table} WHERE workspace_id IN (:a, :b)"),  # noqa: S608
-                {"a": WS_A, "b": WS_B},
-            )
         a = await _seed(UUID(WS_A), session)
         await bind_session_context(session, WS_B, UC)
         b = await _seed(UUID(WS_B), session)
@@ -204,7 +224,7 @@ async def seed() -> tuple[dict[str, UUID], dict[str, UUID]]:
         raise
     finally:
         await session.close()
-        await engine.dispose()
+        await seed_engine.dispose()
     return a, b
 
 
@@ -224,6 +244,29 @@ async def session_a(seed: tuple[dict[str, UUID], dict[str, UUID]]):
     finally:
         await session.rollback()
         await session.close()
+        # CI runs this file BEFORE test_rls_integration, whose "workspace B
+        # sees zero clients" assertion assumes a clean slate. Delete the rows
+        # this file owns (both workspaces), per workspace, so the later file
+        # starts clean. The app role has no DELETE policy on workspaces, so
+        # the two idempotent workspaces rows are left (harmless: the rls test
+        # re-inserts them ON CONFLICT DO NOTHING and counts only `client`).
+        for ws in (WS_A, WS_B):
+            await bind_session_context(verifier, ws, UC)
+            for table in (
+                "client_planning_profile",
+                "business_entity",
+                "implementation_task",
+                "realized_outcome",
+                "extracted_return",
+                "client_tax_year",
+                "client_strategy",
+                "client",
+            ):
+                await verifier.execute(
+                    text(f"DELETE FROM {table} WHERE workspace_id = :w"),  # noqa: S608
+                    {"w": ws},
+                )
+            await verifier.commit()
         await verifier.close()
         await engine.dispose()
 
