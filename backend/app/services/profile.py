@@ -11,6 +11,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.client import Client
 from app.models.profile import ClientPlanningProfile
 from app.schemas.profile import PlanningProfileIn
 from app.services.audit import append_audit_event
@@ -33,6 +34,13 @@ async def upsert_profile(
     client_id: UUID,
     payload: PlanningProfileIn,
 ) -> ClientPlanningProfile:
+    # TPO-FK-1: a parent id from another workspace is refused (404) before the
+    # child insert. Postgres FK checks bypass RLS, so a foreign client id would
+    # otherwise be accepted (and could block the owner's own profile).
+    client = await db.get(Client, client_id)
+    if client is None:
+        raise LookupError("client not found")
+
     profile = await get_profile(db, client_id=client_id)
     if profile is None:
         profile = ClientPlanningProfile(

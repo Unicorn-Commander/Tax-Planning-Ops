@@ -14,6 +14,7 @@ from app.core.config import Settings
 from app.engines.form1040 import Form1040Inputs, calculate_form1040
 from app.integrations.garage import put_object
 from app.integrations.ocr_qwenvl import extract_1040
+from app.models.client import Client
 from app.models.tax_year import (
     ClientTaxYear,
     Document,
@@ -65,6 +66,13 @@ async def create_tax_year(
     workspace_id: UUID,
     payload: ClientTaxYearCreate,
 ) -> ClientTaxYear:
+    # TPO-FK-1: a parent id from another workspace is refused (404) before the
+    # child insert. Postgres FK checks bypass RLS, so a foreign client id would
+    # otherwise be accepted.
+    client = await db.get(Client, payload.client_id)
+    if client is None:
+        raise LookupError("client not found")
+
     tax_year = ClientTaxYear(workspace_id=workspace_id, **payload.model_dump())
     db.add(tax_year)
     await db.flush()
@@ -81,6 +89,13 @@ async def upload_return_document(
     upload: UploadFile,
     settings: Settings,
 ) -> ExtractedReturn:
+    # TPO-FK-1: a parent id from another workspace is refused (404) before the
+    # child insert. Postgres FK checks bypass RLS, so a foreign tax-year id
+    # would otherwise be accepted.
+    tax_year = await db.get(ClientTaxYear, client_tax_year_id)
+    if tax_year is None:
+        raise LookupError("tax year not found")
+
     # Read in chunks with a RUNNING cap: an oversize body without a usable
     # Content-Length is rejected at the first byte over the limit instead of
     # being fully buffered in memory first (TPO-UP-1).

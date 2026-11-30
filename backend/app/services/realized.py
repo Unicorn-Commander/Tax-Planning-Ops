@@ -65,14 +65,23 @@ async def reconcile(
     if tax_year is None:
         raise LookupError("tax year not found")
 
+    # TPO-FK-1: a parent id from another workspace is refused (404) before the
+    # child insert, UNCONDITIONALLY (not only when resolving the planned
+    # figure). Postgres FK checks bypass RLS, so a foreign strategy id would
+    # otherwise be accepted.
+    strategy: ClientStrategy | None = None
+    if payload.client_strategy_id is not None:
+        strategy = await db.get(ClientStrategy, payload.client_strategy_id)
+        if strategy is None:
+            raise LookupError("strategy not found")
+        if strategy.client_tax_year_id != client_tax_year_id:
+            raise ValueError("strategy does not belong to this tax year")
+
     # Resolve the PLANNED figure to measure against — explicit input, else the
     # strategy estimate, else error. Never invented.
     planned_savings_cents = payload.planned_savings_cents
     if planned_savings_cents is None:
-        if payload.client_strategy_id is not None:
-            strategy = await db.get(ClientStrategy, payload.client_strategy_id)
-            if strategy is None or strategy.client_tax_year_id != client_tax_year_id:
-                raise ValueError("strategy does not belong to this tax year")
+        if strategy is not None:
             planned_savings_cents = strategy.estimated_savings_cents
         else:
             raise ValueError("planned_savings_cents required")
