@@ -51,7 +51,7 @@ pytestmark = pytest.mark.integration
 asyncpg = pytest.importorskip("asyncpg")
 del asyncpg
 
-AUTH_ERROR = f"{FRONTEND}/?auth_error=state"
+AUTH_ERROR = f"{FRONTEND}/auth/login?auth_error=state"
 COOKIE = "tpo_oauth_state"  # plain name: FRONTEND is http://localhost
 
 
