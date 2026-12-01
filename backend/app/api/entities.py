@@ -77,7 +77,11 @@ async def remove_entity(
 ) -> None:
     try:
         await delete_entity(
-            db, workspace_id=ctx.workspace_id, actor_uc_uid=ctx.uc_uid, entity_id=entity_id
+            db,
+            workspace_id=ctx.workspace_id,
+            actor_uc_uid=ctx.uc_uid,
+            entity_id=entity_id,
+            client_tax_year_id=tax_year_id,
         )
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
