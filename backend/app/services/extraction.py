@@ -116,10 +116,14 @@ async def upload_return_document(
         raise ValueError("uploaded file is not a valid PDF (missing %PDF header)")
     digest = hashlib.sha256(blob).hexdigest()
     blob_key = f"{workspace_id}/{client_tax_year_id}/source/{digest}.pdf"
+    # TPO-F90-BLOB: the blob is a PDF (validated above) — store it as
+    # application/pdf unconditionally. Echoing the client's Content-Type
+    # (or defaulting to it) let a caller tag a PDF as e.g. text/html, which
+    # a browser honoring that metadata on download could render.
     stored = await put_object(
         key=blob_key,
         data=blob,
-        content_type=upload.content_type or "application/pdf",
+        content_type="application/pdf",
         settings=settings,
     )
     document = Document(
