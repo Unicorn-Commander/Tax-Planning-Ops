@@ -279,7 +279,22 @@ async def confirm_return(
     extracted_return_id: UUID,
     compute_anyway: bool = False,
 ) -> TaxSituationSnapshot:
-    extracted = await get_extracted_return(db, extracted_return_id)
+    # TPO-TWICE-F4: lock the extracted return row BEFORE the replay check.
+    # The check-then-act below (extraction_status + prior event) races two
+    # concurrent confirms: both read the unconfirmed row and both write a
+    # snapshot + a return_confirmed event. FOR UPDATE serializes them in the
+    # same transaction; the loser waits on the row lock, then sees the
+    # winner's committed state and takes the existing replay path.
+    extracted = (
+        await db.execute(
+            select(ExtractedReturn)
+            .options(selectinload(ExtractedReturn.fields))
+            .where(ExtractedReturn.id == extracted_return_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if extracted is None:
+        raise LookupError("extracted return not found")
     tax_year = await db.get(ClientTaxYear, extracted.client_tax_year_id)
     if tax_year is None:
         raise LookupError("tax year not found")
