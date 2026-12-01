@@ -4,10 +4,12 @@ import {
   DEADLINE_UNAVAILABLE,
   MEMO_SAVE_FAILED_LABEL,
   MEMO_SAVE_RETRY_LABEL,
+  PRESENT_MEMO_LOAD_ERROR,
   SIGN_OFF_QUEUE_ERROR,
   deadlineCellText,
   deskHeadline,
   memoSaveStateAfterPutFailure,
+  presentHeadline,
 } from "./load-errors.ts";
 
 test("TPO-SILENT-1: a failed /memos/pending fetch shows the error line, not the all-clear headline", () => {
@@ -43,4 +45,14 @@ test("TPO-SILENT-4: a failed draft save lands in the failed state, not idle", ()
 test("TPO-SILENT-4: the failed state's label says the save failed and offers retry", () => {
   assert.match(MEMO_SAVE_FAILED_LABEL, /save failed/i);
   assert.match(MEMO_SAVE_RETRY_LABEL, /retry/i);
+});
+
+test("TPO-SILENT-5: a failed memo fetch shows the load error, not the sign prompt", () => {
+  const text = presentHeadline(true);
+  assert.equal(text, PRESENT_MEMO_LOAD_ERROR);
+  assert.ok(!text.includes("Sign the memo"));
+});
+
+test("TPO-SILENT-5: a successful load with nothing signed keeps the sign prompt", () => {
+  assert.equal(presentHeadline(false), "Sign the memo to present it.");
 });

@@ -46,3 +46,13 @@ export const MEMO_SAVE_RETRY_LABEL = "Retry";
 export function memoSaveStateAfterPutFailure(): MemoSaveState {
   return "failed";
 }
+
+/* ---- TPO-SILENT-5: present deck memo load (GET /clients/tax-years/{id}/memo) ---- */
+
+export const PRESENT_MEMO_LOAD_ERROR = "Couldn't load the memo. Try again.";
+
+/** The deck's empty-state headline. On a failed memo fetch the sign prompt is
+ *  replaced by the error line; a successful load keeps today's prompt. */
+export function presentHeadline(memoFailed: boolean): string {
+  return memoFailed ? PRESENT_MEMO_LOAD_ERROR : "Sign the memo to present it.";
+}
