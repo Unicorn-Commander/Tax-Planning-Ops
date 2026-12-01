@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -61,7 +62,22 @@ def _configure_app_logging(settings: Settings) -> None:
     level = logging.getLevelName(settings.LOG_LEVEL.strip().upper())
     if not isinstance(level, int):
         level = logging.INFO
-    logging.getLogger("tax_planning_ops").setLevel(level)
+    app_logger = logging.getLogger("tax_planning_ops")
+    app_logger.setLevel(level)
+    # SB1 (r2): a level alone is not enough. Under plain uvicorn neither this
+    # logger nor root carries a handler, so records fall through to
+    # logging.lastResort, whose level is WARNING: the INFO boot line died
+    # there anyway. When neither side has a handler, attach one stderr stream
+    # handler here (once, idempotent across repeated create_app() calls).
+    # Propagate stays as-is so a root handler added later by a deploy log
+    # config still receives records; uvicorn's own loggers are untouched.
+    if not app_logger.handlers and not logging.getLogger().handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setLevel(level)
+        handler.setFormatter(
+            logging.Formatter("%(levelname)s %(name)s %(message)s")
+        )
+        app_logger.addHandler(handler)
 
 
 def create_app() -> FastAPI:
