@@ -33,3 +33,16 @@ export const DEADLINE_LOAD_ERROR = "Couldn't load statutory deadlines. Try again
 export function deadlineCellText(failed: boolean): string | null {
   return failed ? DEADLINE_UNAVAILABLE : null;
 }
+
+/* ---- TPO-SILENT-4: memo draft save (PUT /clients/tax-years/{id}/memo) ---- */
+
+export type MemoSaveState = "idle" | "saving" | "saved" | "failed";
+
+export const MEMO_SAVE_FAILED_LABEL = "Save failed. Nothing was stored.";
+export const MEMO_SAVE_RETRY_LABEL = "Retry";
+
+/** The save state after a failed PUT. It must be "failed" (visible, retryable),
+ *  never "idle" (which reads as "nothing happened"). */
+export function memoSaveStateAfterPutFailure(): MemoSaveState {
+  return "failed";
+}

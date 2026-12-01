@@ -30,6 +30,9 @@ import { Brain, Pencil, ArrowUpDown, EyeOff, Check, GitCompare } from "lucide-re
 import api from "@/lib/api";
 import { DevOnly } from "@/components/dev-only";
 import { centsToUSD } from "@/lib/format";
+import {
+  MEMO_SAVE_FAILED_LABEL, MEMO_SAVE_RETRY_LABEL, memoSaveStateAfterPutFailure, type MemoSaveState,
+} from "@/lib/load-errors";
 import { useAction } from "@/lib/useAction";
 import { useClientOverview, type YearRow } from "@/components/client-overview";
 import {
@@ -108,7 +111,7 @@ export default function MemoPage() {
   // The advisor's working draft body, mirrored locally so the textarea is
   // controlled; seeded from the persisted memo, saved back on blur.
   const [draftBody, setDraftBody] = useState<string>("");
-  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
+  const [saveState, setSaveState] = useState<MemoSaveState>("idle");
   const savedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const planYear: YearRow | undefined = useMemo(() => {
@@ -174,7 +177,8 @@ export default function MemoPage() {
       if (savedTimer.current) clearTimeout(savedTimer.current);
       savedTimer.current = setTimeout(() => setSaveState("idle"), 1800);
     } catch {
-      setSaveState("idle");
+      // TPO-SILENT-4: a failed save must not look like "nothing happened".
+      setSaveState(memoSaveStateAfterPutFailure());
     }
   }, [taxYearId, memo, draftBody]);
 
@@ -359,9 +363,18 @@ export default function MemoPage() {
               <div className="flex items-baseline justify-between">
                 <h2 className="!mb-0"><span className="no">I</span>The situation</h2>
                 {isDraft ? (
-                  <span className="font-mono text-[10px] text-[var(--p-ink-3)]">
-                    {saveState === "saving" ? "saving…" : saveState === "saved" ? "saved ✓" : "editable — saves on blur"}
-                  </span>
+                  saveState === "failed" ? (
+                    <span className="font-mono text-[10px]" style={{ color: "var(--cliff)" }}>
+                      {MEMO_SAVE_FAILED_LABEL}{" "}
+                      <button className="underline decoration-dotted" onClick={() => void saveDraft()}>
+                        {MEMO_SAVE_RETRY_LABEL}
+                      </button>
+                    </span>
+                  ) : (
+                    <span className="font-mono text-[10px] text-[var(--p-ink-3)]">
+                      {saveState === "saving" ? "saving…" : saveState === "saved" ? "saved ✓" : "editable — saves on blur"}
+                    </span>
+                  )
                 ) : null}
               </div>
               {isDraft ? (

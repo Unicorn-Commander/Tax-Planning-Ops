@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   DEADLINE_UNAVAILABLE,
+  MEMO_SAVE_FAILED_LABEL,
+  MEMO_SAVE_RETRY_LABEL,
   SIGN_OFF_QUEUE_ERROR,
   deadlineCellText,
   deskHeadline,
+  memoSaveStateAfterPutFailure,
 } from "./load-errors.ts";
 
 test("TPO-SILENT-1: a failed /memos/pending fetch shows the error line, not the all-clear headline", () => {
@@ -31,4 +34,13 @@ test("TPO-SILENT-2: a failed statutory-deadlines fetch shows 'deadline unavailab
 
 test("TPO-SILENT-2: a successful load keeps today's dash for a contract with no deadline", () => {
   assert.equal(deadlineCellText(false), null);
+});
+
+test("TPO-SILENT-4: a failed draft save lands in the failed state, not idle", () => {
+  assert.equal(memoSaveStateAfterPutFailure(), "failed");
+});
+
+test("TPO-SILENT-4: the failed state's label says the save failed and offers retry", () => {
+  assert.match(MEMO_SAVE_FAILED_LABEL, /save failed/i);
+  assert.match(MEMO_SAVE_RETRY_LABEL, /retry/i);
 });
