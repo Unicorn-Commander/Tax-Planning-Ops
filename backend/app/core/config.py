@@ -80,6 +80,12 @@ class Settings(BaseSettings):
     GARAGE_ACCESS_KEY: str = ""
     GARAGE_SECRET_KEY: str = ""
     GARAGE_BUCKET: str = "tax-planning-ops"
+    # TPO-SILENT-7: dev opt-out. When Garage has no credentials (and the PDF
+    # service has no URL), put_object/render fail loud with a typed error
+    # instead of pretending to store. Set true in dev to keep the old
+    # no-op behaviour (one WARNING per process); default false so a
+    # misconfigured ring cannot silently drop uploaded returns.
+    TPO_ALLOW_NO_STORAGE: bool = False
     OCR_QWENVL_URL: str = ""
     OCR_QWENVL_ENABLED: bool = False
     PDF_SERVICE_URL: str = ""
