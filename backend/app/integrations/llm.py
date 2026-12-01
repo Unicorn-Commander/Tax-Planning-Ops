@@ -8,10 +8,10 @@ None when unconfigured so every caller can fall back gracefully.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import re
+import uuid
 from typing import Any
 
 import httpx
@@ -65,17 +65,13 @@ async def chat(
         # Qwen3 thinking off (llama.cpp --jinja honors this) → faster, clean
         # output. ~0.8s vs 1.4s for gemma4 on 1040 structuring, equally exact.
         payload["chat_template_kwargs"] = {"enable_thinking": False}
-    # TPO-F92-LLM-IDEM: one stable idempotency key per logical request,
-    # derived from the exact request (model + payload). The retry loop below
-    # re-sends the SAME request, so every attempt carries the SAME key: a
-    # gateway that dedupes on Idempotency-Key (or that records the first
-    # attempt's billing) sees one logical call, not N. The key is a digest
-    # (no PII: messages are never logged or stored here), and it is NOT
-    # re-derived per attempt — a fresh key per retry would defeat the
-    # dedupe.
-    idempotency_key = hashlib.sha256(
-        (payload["model"] + json.dumps(payload, sort_keys=True)).encode("utf-8")
-    ).hexdigest()
+    # TPO-F92-LLM-IDEM: one idempotency key per logical call, generated once
+    # before the retry loop. Every attempt (first and retry) carries the SAME
+    # key so a gateway that dedupes on Idempotency-Key sees one logical call,
+    # not N. The key is a random uuid4 hex (32 chars), NOT derived from the
+    # payload: a digest would collide across distinct calls with identical
+    # bodies, silently dropping the second call's billing/response.
+    idempotency_key = uuid.uuid4().hex
     headers["Idempotency-Key"] = idempotency_key
     last_exc: Exception | None = None
     for attempt in range(_MAX_ATTEMPTS):

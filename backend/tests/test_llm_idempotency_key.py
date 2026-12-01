@@ -2,10 +2,10 @@
 
 The chat() retry loop re-sends the same request on 502/503/504 and on
 transport errors. Without an idempotency key a gateway that dedupes (or
-bills) per attempt sees N logical calls for one. The client now derives one
-stable ``Idempotency-Key`` from the exact request (model + payload) BEFORE the
-loop, so every attempt — first and retry — carries the same key, and two
-different requests carry different keys.
+bills) per attempt sees N logical calls for one. The client now generates
+one random ``Idempotency-Key`` (uuid4 hex, 32 chars) BEFORE the loop, so
+every attempt — first and retry — carries the same key, while two
+distinct logical calls always carry different keys.
 
 The transport is an httpx.MockTransport (no network); the retry backoff sleep
 is stubbed out so the tests run instantly. All hosts and subjects are
@@ -64,7 +64,7 @@ async def test_first_attempt_carries_idempotency_key(monkeypatch: pytest.MonkeyP
     assert reply == "fictional reply"
     assert len(seen) == 1
     assert "idempotency-key" in seen[0].headers
-    assert len(seen[0].headers["idempotency-key"]) == 64
+    assert len(seen[0].headers["idempotency-key"]) == 32
 
 
 async def test_retries_after_503_carry_the_same_key(
@@ -122,30 +122,19 @@ async def test_transport_error_retry_carries_the_same_key(
     assert seen[0].headers["idempotency-key"] == seen[1].headers["idempotency-key"]
 
 
-async def test_same_request_same_key_different_request_different_key(
+async def test_distinct_calls_carry_distinct_keys(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen: list[httpx.Request] = []
-    handler = lambda r: _ok()  # noqa: E731
-
-    def recording(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
-        return handler(request)
-
-    real = httpx.AsyncClient
-
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = httpx.MockTransport(recording)
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(llm.httpx, "AsyncClient", factory)
-    monkeypatch.setattr(llm.asyncio, "sleep", lambda _s: _noop())
-
-    await llm.chat(_settings(), [{"role": "user", "content": "fictional one"}])
-    await llm.chat(_settings(), [{"role": "user", "content": "fictional one"}])
-    await llm.chat(
-        _settings(), [{"role": "user", "content": "fictional two"}]
-    )
+    """Two separate logical calls (even with identical payloads) must
+    carry DIFFERENT idempotency keys. A payload-derived digest would
+    collide here, silently dropping the second call's billing/response.
+    A random uuid4 per call avoids that."""
+    seen = _install(monkeypatch, lambda r: _ok())
+    await llm.chat(_settings(), [{"role": "user", "content": "fictional"}])
+    await llm.chat(_settings(), [{"role": "user", "content": "fictional"}])
+    await llm.chat(_settings(), [{"role": "user", "content": "different"}])
     assert len(seen) == 3
-    assert seen[0].headers["idempotency-key"] == seen[1].headers["idempotency-key"]
-    assert seen[0].headers["idempotency-key"] != seen[2].headers["idempotency-key"]
+    keys = [r.headers["idempotency-key"] for r in seen]
+    assert keys[0] != keys[1]
+    assert keys[0] != keys[2]
+    assert keys[1] != keys[2]
