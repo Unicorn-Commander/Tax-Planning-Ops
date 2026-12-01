@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth import require_scopes
 from app.core.config import Settings, get_settings
 from app.db.session import get_tenant_db
+from app.integrations.garage import StorageNotConfiguredError
 from app.integrations.pdf_service import PdfServiceNotConfiguredError
 from app.models.tax_year import PlanDocument
 from app.schemas.auth import AuthContext
@@ -71,4 +72,14 @@ async def post_plan_pdf(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="PDF service is not configured",
+        ) from exc
+    except StorageNotConfiguredError as exc:
+        # TPO-SILENT-A-N1: PDF service configured but no storage credentials
+        # and no dev opt-out. The render happened but nothing was stored and
+        # no PlanDocument row was written; answer 503 (the same answer the
+        # upload route gives, TPO-SILENT-7) so the client knows this is a
+        # server configuration problem, not a missing plan.
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="file storage is not configured",
         ) from exc
