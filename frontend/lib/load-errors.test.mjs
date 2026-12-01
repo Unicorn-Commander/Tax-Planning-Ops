@@ -1,0 +1,21 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { SIGN_OFF_QUEUE_ERROR, deskHeadline } from "./load-errors.ts";
+
+test("TPO-SILENT-1: a failed /memos/pending fetch shows the error line, not the all-clear headline", () => {
+  const text = deskHeadline({ memosFailed: true, unfunded: 0, queueCount: 0, quarter: 4 });
+  assert.equal(text, SIGN_OFF_QUEUE_ERROR);
+  assert.ok(!text.includes("The book is current"));
+});
+
+test("TPO-SILENT-1: a successful empty load keeps today's all-clear headline", () => {
+  const text = deskHeadline({ memosFailed: false, unfunded: 0, queueCount: 0, quarter: 4 });
+  assert.match(text, /^The book is current\./);
+  assert.match(text, /0 items on your desk\./);
+});
+
+test("TPO-SILENT-1: unfunded estimates keep the due-headline when the fetch succeeded", () => {
+  const text = deskHeadline({ memosFailed: false, unfunded: 2, queueCount: 1, quarter: 1 });
+  assert.match(text, /^Q1 estimates are due\./);
+  assert.match(text, /1 item need your signature\./);
+});
