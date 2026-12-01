@@ -142,9 +142,9 @@ async def generate_plan_pdf(
     rendered = await render(payload_dict, settings)
     version = (
         await db.scalar(
-            select(func.coalesce(func.max(PlanDocument.version), 0)).where(
-                PlanDocument.client_tax_year_id == plan_year.id
-            )
+            select(func.coalesce(func.max(PlanDocument.version), 0))
+            .where(PlanDocument.client_tax_year_id == plan_year.id)
+            .with_for_update()
         )
         or 0
     ) + 1
