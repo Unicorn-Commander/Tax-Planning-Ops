@@ -18,16 +18,15 @@ from typing import Any
 
 import pytest
 
+import app.api.returns as returns_api
+import app.core.config as config_mod
+import app.services.extraction as extraction_service
 from app.integrations.garage import (
     StorageNotConfiguredError,
     put_object,
 )
-from tests.helpers.upload_harness import AUTH, FakeSession, build_client, upload_path
-
-import app.api.returns as returns_api
-import app.core.config as config_mod
-import app.services.extraction as extraction_service
 from app.models.tax_year import ExtractedReturn
+from tests.helpers.upload_harness import AUTH, FakeSession, build_client, upload_path
 
 
 def _settings(allow: bool) -> Any:
