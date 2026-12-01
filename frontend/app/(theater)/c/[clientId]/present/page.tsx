@@ -32,6 +32,7 @@ import Link from "next/link";
 import { ArrowLeft } from "lucide-react";
 import api from "@/lib/api";
 import { centsToUSD } from "@/lib/format";
+import { presentHeadline } from "@/lib/load-errors";
 import { businessDate } from "@/lib/time";
 import { useClientOverview, type YearRow } from "@/components/client-overview";
 import {
@@ -120,6 +121,9 @@ export default function PresentPage() {
   // clientId is provided by the ClientOverviewProvider in the (theater) layout.
   const { clientId, overview, loading } = useClientOverview();
   const [state, setState] = useState<MemoState | null>(null);
+  // TPO-SILENT-5: a failed memo fetch is NOT "nothing signed yet"; the deck
+  // says the load failed instead of prompting to sign.
+  const [memoFailed, setMemoFailed] = useState(false);
   const [branding, setBranding] = useState<Branding | null>(null);
   const [fee, setFee] = useState<EngagementFee | null>(null);
   const [sLoading, setSLoading] = useState(false);
@@ -138,10 +142,11 @@ export default function PresentPage() {
   useEffect(() => {
     if (!taxYearId) return;
     setSLoading(true);
+    setMemoFailed(false);
     api
       .get<MemoState>(`/clients/tax-years/${taxYearId}/memo`)
       .then((r) => setState(r.data))
-      .catch(() => setState(null))
+      .catch(() => { setState(null); setMemoFailed(true); })
       .finally(() => setSLoading(false));
   }, [taxYearId]);
 
@@ -293,17 +298,21 @@ export default function PresentPage() {
         <div className="flex flex-1 items-center justify-center px-6 py-16">
           <div className="sheet plate" style={{ padding: "64px 72px", maxWidth: 720, textAlign: "center" }}>
             <MicroLabel style={{ justifyContent: "center" }}>Present</MicroLabel>
-            <h1 style={{ fontSize: 34, margin: "16px 0 10px" }}>Sign the memo to present it.</h1>
-            <p className="lede" style={{ fontSize: 17, color: "var(--p-ink-2)" }}>
-              The client deck is built from the <b>signed</b> memorandum — its sealed
-              narrative, the engine-verified findings, and the identified savings.
-              Nothing here is shown to a client until you&rsquo;ve reviewed and sealed it.
-            </p>
-            <p style={{ marginTop: 14, fontSize: 14.5, color: "var(--p-ink-3)" }}>
-              {newerDraft
-                ? `${clientName} · ${taxYear}: a draft is in progress on the Memo page — sign it to unlock present mode.`
-                : `${clientName} · ${taxYear}: run the strategist on the Memo page, review the findings, then sign & seal.`}
-            </p>
+            <h1 style={{ fontSize: 34, margin: "16px 0 10px" }}>{presentHeadline(memoFailed)}</h1>
+            {memoFailed ? null : (
+              <>
+                <p className="lede" style={{ fontSize: 17, color: "var(--p-ink-2)" }}>
+                  The client deck is built from the <b>signed</b> memorandum — its sealed
+                  narrative, the engine-verified findings, and the identified savings.
+                  Nothing here is shown to a client until you&rsquo;ve reviewed and sealed it.
+                </p>
+                <p style={{ marginTop: 14, fontSize: 14.5, color: "var(--p-ink-3)" }}>
+                  {newerDraft
+                    ? `${clientName} · ${taxYear}: a draft is in progress on the Memo page — sign it to unlock present mode.`
+                    : `${clientName} · ${taxYear}: run the strategist on the Memo page, review the findings, then sign & seal.`}
+                </p>
+              </>
+            )}
             <Link
               href={`/c/${clientId}/memo`}
               className="mini-btn seal mt-6 inline-flex items-center gap-1.5 no-underline"

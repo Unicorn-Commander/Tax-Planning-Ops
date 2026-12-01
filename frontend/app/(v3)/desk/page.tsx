@@ -17,9 +17,10 @@
 // [additive] (honestly labeled): low-confidence-extraction queue items (need a
 //   per-client extraction list).
 
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import api from "@/lib/api";
+import { deskHeadline } from "@/lib/load-errors";
 import { pickBracketSet } from "@/lib/brackets";
 import { DevOnly } from "@/components/dev-only";
 import { centsToUSD } from "@/lib/format";
@@ -122,6 +123,9 @@ export default function DeskPage() {
   const [overviews, setOverviews] = useState<Record<string, Overview>>({});
   const [sets, setSets] = useState<BracketSet[]>([]);
   const [pendingMemos, setPendingMemos] = useState<PendingMemo[]>([]);
+  // TPO-SILENT-1: a failed /memos/pending call is NOT an empty queue; the
+  // headline says so instead of the all-clear text.
+  const [memosFailed, setMemosFailed] = useState(false);
   const [journal, setJournal] = useState<JournalTail | null>(null);
   // [live] duty band roster (null = loading; [] = empty/unavailable → honest empty state)
   const [duty, setDuty] = useState<RegistryAgent[] | null>(null);
@@ -131,7 +135,7 @@ export default function DeskPage() {
   useEffect(() => { api.get<{ agents: RegistryAgent[] }>("/agents/registry").then((r) => setDuty(Array.isArray(r.data?.agents) ? r.data.agents : [])).catch(() => setDuty([])); }, []);
   useEffect(() => { api.get("/admin/tax-bracket-sets").then((r) => setSets(r.data)).catch(() => setSets([])); }, []);
   // [live] drafted memos awaiting sign-off — folded into the queue below
-  useEffect(() => { api.get<PendingMemo[]>("/memos/pending").then((r) => setPendingMemos(Array.isArray(r.data) ? r.data : [])).catch(() => setPendingMemos([])); }, []);
+  useEffect(() => { api.get<PendingMemo[]>("/memos/pending").then((r) => setPendingMemos(Array.isArray(r.data) ? r.data : [])).catch(() => { setPendingMemos([]); setMemosFailed(true); }); }, []);
   // [live] audit-journal tail — drives the ticker + the ledger-verified mark
   useEffect(() => { api.get<JournalTail>("/lifecycle/journal?tail=20").then((r) => setJournal(r.data)).catch(() => setJournal(null)); }, []);
   useEffect(() => {
@@ -255,7 +259,11 @@ export default function DeskPage() {
       <section className="rise">
         <MicroLabel>The desk · planning year {fedSet?.tax_year ?? 2026}</MicroLabel>
         <h1 className="mt-2 text-[38px] font-extrabold leading-[1.08] tracking-[-0.025em]">
-          {season.unfunded > 0 ? <>Q{qNum} estimates are due.<br />{queue.length} item{queue.length === 1 ? "" : "s"} need your signature.</> : <>The book is current.<br />{queue.length} item{queue.length === 1 ? "" : "s"} on your desk.</>}
+          {deskHeadline({ memosFailed, unfunded: season.unfunded, queueCount: queue.length, quarter: qNum })
+            .split("\n")
+            .map((line, i) => (
+              <Fragment key={i}>{i > 0 ? <br /> : null}{line}</Fragment>
+            ))}
         </h1>
         <Annotation className="mt-1 block">The strategist works the file. You sign the memo.</Annotation>
         <div className="mt-3.5 flex flex-wrap gap-x-6 gap-y-1.5 text-[12.5px] text-[var(--g-ink-3)]">
