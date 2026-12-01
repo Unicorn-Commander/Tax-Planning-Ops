@@ -140,23 +140,6 @@ async def tax_ops_org(
     return answered
 
 
-async def check_tax_ops_access(
-    *,
-    bearer: str,
-    sub: str,
-    settings: Settings,
-    org_id: str | None = None,
-) -> bool:
-    """Is the caller entitled to Tax-Planning-Ops (in ``org_id``, if given)?
-    Off (ENTITLEMENT_CHECK_ENABLED=false) = allowed without asking."""
-    if not settings.ENTITLEMENT_CHECK_ENABLED:
-        return True
-    return (
-        await tax_ops_org(bearer=bearer, sub=sub, settings=settings, org_id=org_id)
-        is not None
-    )
-
-
 def log_entitlement_config(settings: Settings) -> None:
     """One startup error line when the check is on but has nowhere to ask."""
     if settings.ENTITLEMENT_CHECK_ENABLED and not settings.OPS_CENTER_URL.strip():

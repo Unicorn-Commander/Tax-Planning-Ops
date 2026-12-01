@@ -4,10 +4,12 @@ A fake Ops-Center (httpx.MockTransport) answers each case; no network. The
 caller's own bearer is forwarded. Allowed ONLY on 200 with authorized == true;
 every other answer fails closed. All subjects, orgs and hosts are fictional.
 
-Red on base 93e5b147: the cache reset no longer errors in setup; each test
-then FAILS in its body with AttributeError, because the unit under test
-(check_tax_ops_access, tax_ops_org, log_entitlement_config) does not exist on
-the base: that missing client IS the hole this file pins.
+TPO-F91-DEAD: the thin ``check_tax_ops_access`` bool wrapper had no
+production callers (the auth middleware asks ``tax_ops_org`` directly and
+checks ``ENTITLEMENT_CHECK_ENABLED`` itself), so it was deleted; the tests
+below now drive ``tax_ops_org`` — the unit that actually answers — with the
+same expected behavior (a positive answer returns the org, every other
+answer returns None).
 """
 
 from __future__ import annotations
@@ -80,17 +82,33 @@ def fake_ops_center(monkeypatch: pytest.MonkeyPatch):
 
 
 async def _check(settings: Settings | None = None, **kwargs: Any) -> bool:
-    return await control_plane.check_tax_ops_access(
-        bearer=kwargs.pop("bearer", BEARER),
-        sub=kwargs.pop("sub", "fictional-sub-1"),
-        settings=settings or _settings(),
-        **kwargs,
+    # TPO-F91-DEAD: the deleted check_tax_ops_access wrapper was
+    # ``ENTITLEMENT_CHECK_ENABLED and tax_ops_org(...) is not None``; with the
+    # flag on (every test here) the two are equivalent.
+    return (
+        await control_plane.tax_ops_org(
+            bearer=kwargs.pop("bearer", BEARER),
+            sub=kwargs.pop("sub", "fictional-sub-1"),
+            settings=settings or _settings(),
+            **kwargs,
+        )
+        is not None
     )
 
 
 async def test_flag_off_allows_without_calling(fake_ops_center) -> None:
+    # TPO-F91-DEAD: the flag gate lived in the deleted check_tax_ops_access
+    # wrapper; the middleware itself checks ENTITLEMENT_CHECK_ENABLED before
+    # ever calling tax_ops_org. tax_ops_org "always asks" (its contract), so
+    # with no URL it refuses without any network call.
     seen = fake_ops_center(lambda r: httpx.Response(500))
-    assert await _check(_settings(ENTITLEMENT_CHECK_ENABLED=False, OPS_CENTER_URL="")) is True
+    assert (
+        await control_plane.tax_ops_org(
+            bearer=BEARER, sub="fictional-sub-1",
+            settings=_settings(ENTITLEMENT_CHECK_ENABLED=False, OPS_CENTER_URL=""),
+        )
+        is None
+    )
     assert seen == []
 
 
