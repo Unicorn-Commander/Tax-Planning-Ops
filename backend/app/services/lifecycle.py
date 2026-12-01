@@ -4,10 +4,11 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.tax_config import TaxBracketSet
-from app.models.tax_year import ClientTaxYear
+from app.models.tax_year import AuditJournal, ClientTaxYear
 from app.services.audit import append_audit_event, verify_audit_chain
 from app.services.tax_config import resolve_bracket_set
 
@@ -42,6 +43,24 @@ async def finalize_plan(
     plan = await db.get(ClientTaxYear, plan_tax_year_id)
     if plan is None or plan.role != "plan":
         raise LookupError("plan year not found")
+    # TPO-F92-CONFIRM: a replayed finalize (double-click, retried request)
+    # must not re-stamp finalized_at, re-pin the bracket config or append a
+    # second "plan_finalized" audit event. The first finalize set
+    # finalized_at and appended that event for this aggregate — if both are
+    # present this call is a replay: return the plan as-is.
+    if plan.finalized_at is not None:
+        previous_event = await db.scalar(
+            select(AuditJournal)
+            .where(
+                AuditJournal.workspace_id == workspace_id,
+                AuditJournal.event_type == "plan_finalized",
+                AuditJournal.aggregate_type == "client_tax_year",
+                AuditJournal.aggregate_id == plan.id,
+            )
+            .order_by(AuditJournal.created_at.desc(), AuditJournal.id.desc())
+        )
+        if previous_event is not None:
+            return plan
     bracket_set = await resolve_bracket_set(
         db, tax_year=plan.tax_year, filing_status=plan.filing_status
     )
@@ -58,7 +77,12 @@ async def finalize_plan(
         event_type="plan_finalized",
         aggregate_type="client_tax_year",
         aggregate_id=plan.id,
-        payload={"pinned_bracket_set_id": str(bracket_set.id), "finalized_at": plan.finalized_at},
+        payload={
+            "pinned_bracket_set_id": str(bracket_set.id),
+            "finalized_at": (
+                plan.finalized_at.isoformat() if plan.finalized_at else None
+            ),
+        },
     )
     return plan
 
