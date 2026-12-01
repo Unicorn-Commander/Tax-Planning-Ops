@@ -40,7 +40,16 @@ async def finalize_plan(
     actor_uc_uid: str,
     plan_tax_year_id: UUID,
 ) -> ClientTaxYear:
-    plan = await db.get(ClientTaxYear, plan_tax_year_id)
+    # TPO-TWICE-F2: lock the row being finalized BEFORE the replay check.
+    # The check-then-act below (finalized_at + prior event) races two
+    # concurrent finalizes: both read the unfinalized row and both finalize.
+    # FOR UPDATE serializes them in the same transaction; the loser sees the
+    # winner's committed state and takes the replay path.
+    plan = (
+        await db.execute(
+            select(ClientTaxYear).where(ClientTaxYear.id == plan_tax_year_id).with_for_update()
+        )
+    ).scalar_one_or_none()
     if plan is None or plan.role != "plan":
         raise LookupError("plan year not found")
     # TPO-F92-CONFIRM: a replayed finalize (double-click, retried request)
