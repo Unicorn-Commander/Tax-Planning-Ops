@@ -20,6 +20,11 @@ class Settings(BaseSettings):
     APP_VERSION: str = "0.2.0"
     ENV: Literal["dev", "test", "staging", "prod"] = "dev"
     DEBUG: bool = False
+    # Level for the app logger ("tax_planning_ops"). Plain uvicorn leaves the
+    # root logger at WARNING, which silently drops the INFO lines the app
+    # emits (the tpo_controls boot line above all). Default INFO so boot is
+    # never silent; set WARNING+ per ring to quiet it.
+    LOG_LEVEL: str = "INFO"
 
     @field_validator("ENV", mode="before")
     @classmethod
