@@ -38,7 +38,7 @@ from app.api.workspaces import router as workspaces_router
 from app.core.auth import JWTAuthMiddleware
 from app.core.config import get_settings
 from app.db.session import close_db
-from app.integrations.control_plane import log_entitlement_config
+from app.integrations.control_plane import log_entitlement_config, log_tpo_controls
 from app.middleware.security_headers import SecurityHeadersMiddleware
 from app.middleware.upload_cap import UploadCapMiddleware
 from app.oauth_discovery import MCPPathCORSMiddleware
@@ -54,6 +54,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 def create_app() -> FastAPI:
     settings = get_settings()
     log_entitlement_config(settings)
+    # TPO-CONFIG-F5: one INFO boot line (booleans only) so the ring's control
+    # state is visible at startup without a secret or URL in the log.
+    log_tpo_controls(settings)
     # Don't expose the full API surface (routes/models/examples) unauthenticated
     # in production for a PII-bearing tax product.
     docs_enabled = settings.ENV != "prod"

@@ -10,6 +10,7 @@ from sqlalchemy.orm import selectinload
 from app.core.auth import require_scopes
 from app.core.config import Settings, get_settings
 from app.db.session import get_tenant_db
+from app.integrations.garage import StorageNotConfiguredError
 from app.models.tax_year import ClientTaxYear, ExtractedField, ExtractedReturn
 from app.schemas.auth import AuthContext
 from app.schemas.extraction import (
@@ -80,6 +81,14 @@ async def post_form1040_document(
         )
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except StorageNotConfiguredError as exc:
+        # TPO-SILENT-7: no storage credentials and no dev opt-out. The upload
+        # was refused before anything was stored or written; answer 503 so the
+        # client knows this is a server configuration problem, not a bad file.
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="file storage is not configured",
+        ) from exc
     except UploadTooLargeError as exc:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=str(exc)

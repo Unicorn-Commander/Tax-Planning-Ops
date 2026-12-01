@@ -147,3 +147,37 @@ def log_entitlement_config(settings: Settings) -> None:
             "ENTITLEMENT_CHECK_ENABLED=true but OPS_CENTER_URL is empty: "
             "every caller will be refused"
         )
+
+
+def tpo_controls(settings: Settings) -> dict[str, bool]:
+    """The TPO-CONFIG-F5 boot line: ONE INFO record per startup named
+    "tpo_controls" carrying ONLY booleans, so a misconfigured ring is
+    visible at boot without a secret or a URL ever touching the log.
+
+    Keys: storage_configured (both Garage keys set),
+    pdf_service_configured (PDF_SERVICE_URL set),
+    entitlement_check_enabled, standalone_mode, docs_enabled (ENV is not
+    prod), llm_configured (LLM_GATEWAY_URL set), allow_no_storage
+    (TPO_ALLOW_NO_STORAGE), production (ENV is prod). The values are
+    booleans only; this helper never returns a URL or a secret value.
+    """
+    return {
+        "storage_configured": bool(
+            settings.GARAGE_ACCESS_KEY and settings.GARAGE_SECRET_KEY
+        ),
+        "pdf_service_configured": bool(settings.PDF_SERVICE_URL),
+        "entitlement_check_enabled": bool(settings.ENTITLEMENT_CHECK_ENABLED),
+        "standalone_mode": bool(settings.STANDALONE_MODE),
+        "docs_enabled": settings.ENV != "prod",
+        "llm_configured": bool(settings.LLM_GATEWAY_URL),
+        "allow_no_storage": bool(settings.TPO_ALLOW_NO_STORAGE),
+        "production": settings.ENV == "prod",
+    }
+
+
+def log_tpo_controls(settings: Settings) -> None:
+    """Emit the one INFO boot line. Never a secret or URL value: the dict
+    above is booleans only, and JSON keeps it on a single greppable line."""
+    import json
+
+    logger.info("tpo_controls %s", json.dumps(tpo_controls(settings), sort_keys=True))
