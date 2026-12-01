@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -36,7 +37,7 @@ from app.api.stream import router as stream_router
 from app.api.tasks import router as tasks_router
 from app.api.workspaces import router as workspaces_router
 from app.core.auth import JWTAuthMiddleware
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.db.session import close_db
 from app.integrations.control_plane import log_entitlement_config, log_tpo_controls
 from app.middleware.security_headers import SecurityHeadersMiddleware
@@ -51,8 +52,21 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await close_db()
 
 
+def _configure_app_logging(settings: Settings) -> None:
+    # TPO-SILENT-A-N2: plain uvicorn (docker-entrypoint.sh) never configures
+    # the root logger, and Python's root defaults to WARNING, so every INFO
+    # the app emits (the tpo_controls boot line above all) was silently
+    # dropped. Pin the app logger to LOG_LEVEL (default INFO) so boot is
+    # never silent. Unknown level names fall back to INFO.
+    level = logging.getLevelName(settings.LOG_LEVEL.strip().upper())
+    if not isinstance(level, int):
+        level = logging.INFO
+    logging.getLogger("tax_planning_ops").setLevel(level)
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
+    _configure_app_logging(settings)
     log_entitlement_config(settings)
     # TPO-CONFIG-F5: one INFO boot line (booleans only) so the ring's control
     # state is visible at startup without a secret or URL in the log.
