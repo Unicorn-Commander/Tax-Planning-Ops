@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth import require_scopes
 from app.core.config import Settings, get_settings
 from app.db.session import get_tenant_db
+from app.integrations.pdf_service import PdfServiceNotConfiguredError
 from app.models.tax_year import PlanDocument
 from app.schemas.auth import AuthContext
 from app.schemas.pdf import BrandingIn, PlanDocumentOut
@@ -63,3 +64,11 @@ async def post_plan_pdf(
         )
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except PdfServiceNotConfiguredError as exc:
+        # TPO-SILENT-9: no PDF service and no dev opt-out. Nothing was
+        # rendered or stored; answer 503 so the client knows this is a
+        # server configuration problem, not a missing plan.
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="PDF service is not configured",
+        ) from exc
