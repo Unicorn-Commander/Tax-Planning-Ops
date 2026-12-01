@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.request_context import current_door
@@ -55,6 +55,15 @@ async def append_audit_event(
     # Stamp the door this action came through (gui/console/mcp/api) as provenance,
     # unless the caller already set it. Covered by the hash like any payload field.
     payload = {"door": current_door.get(), **payload}
+    # TPO-TWICE-F1: serialize appends per chain (workspace) BEFORE reading the
+    # head. Two concurrent appends otherwise both read the same head and fork
+    # the hash chain. A transaction-scoped advisory lock on a key derived from
+    # the workspace id is held until the surrounding transaction ends, so the
+    # head read and the insert below are one critical section.
+    await db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext(:chain_scope))"),
+        {"chain_scope": f"audit_journal:{workspace_id}"},
+    )
     previous = await db.scalar(
         select(AuditJournal)
         .where(AuditJournal.workspace_id == workspace_id)

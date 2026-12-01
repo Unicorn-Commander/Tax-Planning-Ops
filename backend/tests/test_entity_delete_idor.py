@@ -37,17 +37,17 @@ class _FakeSession:
         return None
 
     async def execute(self, stmt: Any, *_a: Any, **_k: Any) -> Any:
-        result: Any = {}
+        # pg_advisory_xact_lock (TPO-TWICE-F1) and other raw-SQL calls are
+        # no-ops here; the head-read select is answered with an empty scalars.
+        class _Result:
+            def scalars(self) -> Any:
+                class _S:
+                    def all(self) -> list[Any]:
+                        return []
 
-        def scalars() -> Any:
-            class _S:
-                def all(self) -> list[Any]:
-                    return []
+                return _S()
 
-            return _S()
-
-        result.scalars = scalars
-        return result
+        return _Result()
 
 
 def _entity(client_tax_year_id: UUID) -> BusinessEntity:

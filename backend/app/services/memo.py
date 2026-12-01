@@ -213,7 +213,17 @@ async def sign_memo(
 ) -> Memo:
     """Seal a draft: snapshot its content hash, append a ``memo.signed`` event to
     the audit hash-chain, and flip the row to 'signed' with the seal reference."""
-    memo = await db.get(Memo, memo_id)
+    # TPO-TWICE-F3: lock the memo row BEFORE the signed check. The
+    # check-then-act below (status != draft) races two concurrent signs: both
+    # read the draft and both seal it, appending two memo.signed events.
+    # FOR UPDATE serializes them in the same transaction; the loser waits on
+    # the row lock, then sees the winner's committed 'signed' status and
+    # takes the existing "only a draft memo can be signed" path.
+    memo = (
+        await db.execute(
+            select(Memo).where(Memo.id == memo_id).with_for_update()
+        )
+    ).scalar_one_or_none()
     if memo is None:
         raise LookupError("memo not found")
     if memo.status != "draft":
