@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { SIGN_OFF_QUEUE_ERROR, deskHeadline } from "./load-errors.ts";
+import {
+  DEADLINE_UNAVAILABLE,
+  SIGN_OFF_QUEUE_ERROR,
+  deadlineCellText,
+  deskHeadline,
+} from "./load-errors.ts";
 
 test("TPO-SILENT-1: a failed /memos/pending fetch shows the error line, not the all-clear headline", () => {
   const text = deskHeadline({ memosFailed: true, unfunded: 0, queueCount: 0, quarter: 4 });
@@ -18,4 +23,12 @@ test("TPO-SILENT-1: unfunded estimates keep the due-headline when the fetch succ
   const text = deskHeadline({ memosFailed: false, unfunded: 2, queueCount: 1, quarter: 1 });
   assert.match(text, /^Q1 estimates are due\./);
   assert.match(text, /1 item need your signature\./);
+});
+
+test("TPO-SILENT-2: a failed statutory-deadlines fetch shows 'deadline unavailable' in the cell", () => {
+  assert.equal(deadlineCellText(true), DEADLINE_UNAVAILABLE);
+});
+
+test("TPO-SILENT-2: a successful load keeps today's dash for a contract with no deadline", () => {
+  assert.equal(deadlineCellText(false), null);
 });

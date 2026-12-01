@@ -21,3 +21,15 @@ export function deskHeadline(opts: {
     ? `Q${opts.quarter} estimates are due.\n${items} need your signature.`
     : `The book is current.\n${items} on your desk.`;
 }
+
+/* ---- TPO-SILENT-2: plan deadline catalog (GET /statutory-deadlines) ---- */
+
+export const DEADLINE_UNAVAILABLE = "deadline unavailable";
+export const DEADLINE_LOAD_ERROR = "Couldn't load statutory deadlines. Try again.";
+
+/** Text for a contract's deadline cell when no date is known: on a failed
+ *  catalog fetch say the deadline is unavailable; on a successful load return
+ *  null so the page keeps today's dash (empty because there is none). */
+export function deadlineCellText(failed: boolean): string | null {
+  return failed ? DEADLINE_UNAVAILABLE : null;
+}

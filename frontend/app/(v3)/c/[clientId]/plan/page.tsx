@@ -34,6 +34,7 @@ import Link from "next/link";
 import api from "@/lib/api";
 import { DevOnly, SHOW_DEV_LABELS } from "@/components/dev-only";
 import { centsToUSD } from "@/lib/format";
+import { DEADLINE_LOAD_ERROR, deadlineCellText } from "@/lib/load-errors";
 import { formatDateOnly } from "@/lib/time";
 import { useClientOverview, type QuarterRow, type StrategyRow } from "@/components/client-overview";
 import {
@@ -194,6 +195,9 @@ export default function PlanPage() {
   // and re-fetched after a mutation (the overview reload() does not cover them).
   const [tasks, setTasks] = useState<TaskOut[] | null>(null);
   const [deadlines, setDeadlines] = useState<StatutoryDeadline[]>([]);
+  // TPO-SILENT-2: a failed catalog fetch is NOT an empty catalog; the deadline
+  // cells and one page-level line say so instead of showing dashes.
+  const [deadlinesFailed, setDeadlinesFailed] = useState(false);
   const [realized, setRealized] = useState<RealizedOutcome[] | null>(null);
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null); // task being advanced
   const [seedingStrategyId, setSeedingStrategyId] = useState<string | null>(null); // strategy → contract
@@ -240,9 +244,10 @@ export default function PlanPage() {
   /* ---- fetch the statutory-deadline catalog for this tax year — LIVE ---- */
   useEffect(() => {
     if (taxYear == null) { setDeadlines([]); return; }
+    setDeadlinesFailed(false);
     api.get<StatutoryDeadline[]>(`/statutory-deadlines`, { params: { tax_year: taxYear } })
       .then((r) => setDeadlines(r.data))
-      .catch(() => setDeadlines([]));
+      .catch(() => { setDeadlines([]); setDeadlinesFailed(true); });
   }, [taxYear]);
 
   // key → catalog entry, so a task's statutory_key resolves to its label + citation + date.
@@ -582,6 +587,12 @@ export default function PlanPage() {
           </div>
         </PanelHead>
 
+        {deadlinesFailed ? (
+          <div className="border-b border-[var(--g-hairline-soft)] px-[22px] py-2 text-[12px] text-[var(--cliff)]">
+            {DEADLINE_LOAD_ERROR}
+          </div>
+        ) : null}
+
         {overview.strategies.length === 0 ? (
           <div className="px-6 py-10 text-center text-[13.5px] text-[var(--g-ink-3)]">
             No strategies identified yet. Run the strategist to surface opportunities.
@@ -596,6 +607,7 @@ export default function PlanPage() {
                 task={taskByStrategy.get(s.id) ?? null}
                 deadlineByKey={deadlineByKey}
                 deadlines={deadlines}
+                deadlinesFailed={deadlinesFailed}
                 onAdvance={advanceTask}
                 onSeed={seedContract}
                 advancing={busyTaskId === (taskByStrategy.get(s.id)?.id ?? "")}
@@ -847,6 +859,7 @@ function ContractRow({
   task,
   deadlineByKey,
   deadlines,
+  deadlinesFailed,
   onAdvance,
   onSeed,
   advancing,
@@ -857,6 +870,7 @@ function ContractRow({
   task: TaskOut | null;
   deadlineByKey: Map<string, StatutoryDeadline>;
   deadlines: StatutoryDeadline[];
+  deadlinesFailed: boolean;
   onAdvance: (task: TaskOut) => void;
   onSeed: (strategy: StrategyRow, statutoryKey?: string) => void;
   advancing: boolean;
@@ -935,7 +949,9 @@ function ContractRow({
               ) : null}
             </span>
           ) : (
-            <span className="text-[var(--g-ink-3)] font-mono text-[10px]">—</span>
+            <span className="text-[var(--g-ink-3)] font-mono text-[10px]">
+              {deadlineCellText(deadlinesFailed) ?? "—"}
+            </span>
           )}
         </FieldBox>
         <FieldBox label="proof">
