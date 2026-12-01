@@ -28,7 +28,6 @@ def _client_with_recording_put(
 ) -> Any:
     client = build_client(monkeypatch, ocr_result=None)
     import app.services.extraction as extraction_service
-
     from app.integrations.garage import StoredBlob
 
     async def _recording_put_object(**kwargs: Any) -> StoredBlob:
