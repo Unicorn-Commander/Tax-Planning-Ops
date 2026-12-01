@@ -113,9 +113,12 @@ async def delete_entity(
     workspace_id: UUID,
     actor_uc_uid: str,
     entity_id: UUID,
+    client_tax_year_id: UUID,
 ) -> None:
     entity = await db.get(BusinessEntity, entity_id)
     if entity is None:
+        raise LookupError("business entity not found")
+    if entity.client_tax_year_id != client_tax_year_id:
         raise LookupError("business entity not found")
     await db.delete(entity)
     await db.flush()

@@ -15,6 +15,7 @@ back to the manual hand-key path.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 from typing import Any
@@ -56,7 +57,7 @@ def _pdf_text(pdf_bytes: bytes) -> str:
         return ""
 
 
-def _render_pages(pdf_bytes: bytes, dpi: int, max_pages: int = 3) -> list[bytes]:
+def _render_pages(pdf_bytes: bytes, dpi: int, max_pages: int) -> list[bytes]:
     """Render PDF pages to PNG bytes (pymupdf). 1040 fits in 1-3 pages."""
     try:
         import fitz  # pymupdf
@@ -192,18 +193,34 @@ async def extract_1040(pdf_bytes: bytes, settings: Settings) -> dict[str, Any] |
     if not settings.OCR_QWENVL_ENABLED or not llm_enabled(settings):
         return None
 
-    # Tier 1 — text layer (most digital 1040s).
-    text = _pdf_text(pdf_bytes)
+    timeout = settings.OCR_TIMEOUT_SECONDS
     parsed: dict[str, Any] | None = None
     extractor = ""
     page_errors: list[int] = []
+
+    # Tier 1 — text layer (most digital 1040s).
+    try:
+        text = await asyncio.wait_for(
+            asyncio.to_thread(_pdf_text, pdf_bytes), timeout=timeout
+        )
+    except (TimeoutError, Exception):  # noqa: BLE001
+        text = ""
     if text:
         parsed = await _structure_text(text, settings)
         extractor = f"text-layer+{settings.LLM_OCR_MODEL}"
 
     # Tiers 2/3 — scanned/image PDFs.
     if not parsed:
-        images = _render_pages(pdf_bytes, settings.OCR_RENDER_DPI)
+        try:
+            images = await asyncio.wait_for(
+                asyncio.to_thread(
+                    _render_pages, pdf_bytes, settings.OCR_RENDER_DPI,
+                    settings.OCR_MAX_PAGES,
+                ),
+                timeout=timeout,
+            )
+        except (TimeoutError, Exception):  # noqa: BLE001
+            images = []
         if images and settings.OCR_SERVICE_URL:
             ocr_text, page_errors = await _ocr_service_text(images, settings)
             if ocr_text:

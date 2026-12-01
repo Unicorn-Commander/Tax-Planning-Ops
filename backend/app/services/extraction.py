@@ -16,6 +16,7 @@ from app.integrations.garage import put_object
 from app.integrations.ocr_qwenvl import extract_1040
 from app.models.client import Client
 from app.models.tax_year import (
+    AuditJournal,
     ClientTaxYear,
     Document,
     ExtractedField,
@@ -116,10 +117,14 @@ async def upload_return_document(
         raise ValueError("uploaded file is not a valid PDF (missing %PDF header)")
     digest = hashlib.sha256(blob).hexdigest()
     blob_key = f"{workspace_id}/{client_tax_year_id}/source/{digest}.pdf"
+    # TPO-F90-BLOB: the blob is a PDF (validated above) — store it as
+    # application/pdf unconditionally. Echoing the client's Content-Type
+    # (or defaulting to it) let a caller tag a PDF as e.g. text/html, which
+    # a browser honoring that metadata on download could render.
     stored = await put_object(
         key=blob_key,
         data=blob,
-        content_type=upload.content_type or "application/pdf",
+        content_type="application/pdf",
         settings=settings,
     )
     document = Document(
@@ -278,6 +283,30 @@ async def confirm_return(
     tax_year = await db.get(ClientTaxYear, extracted.client_tax_year_id)
     if tax_year is None:
         raise LookupError("tax year not found")
+    # TPO-F92-CONFIRM: a replayed confirm (double-click, retried request) must
+    # not write a second snapshot or a second audit event. The first confirm
+    # stamped extraction_status="confirmed" and appended a "return_confirmed"
+    # audit event for this aggregate — if both are present, this call is a
+    # replay: return the snapshot the first confirm wrote. The guard reads
+    # committed state, so it also survives a retry on a fresh session after
+    # the first attempt committed.
+    if extracted.extraction_status == "confirmed":
+        previous_event = await db.scalar(
+            select(AuditJournal)
+            .where(
+                AuditJournal.workspace_id == workspace_id,
+                AuditJournal.event_type == "return_confirmed",
+                AuditJournal.aggregate_type == "extracted_return",
+                AuditJournal.aggregate_id == extracted.id,
+            )
+            .order_by(AuditJournal.created_at.desc(), AuditJournal.id.desc())
+        )
+        if previous_event is not None:
+            snapshot_id = previous_event.payload.get("snapshot_id")
+            if snapshot_id is not None:
+                snapshot = await db.get(TaxSituationSnapshot, UUID(snapshot_id))
+                if snapshot is not None:
+                    return snapshot
     has_any_value = any(
         field.corrected_value_cents is not None or field.value_cents is not None
         for field in extracted.fields
@@ -329,7 +358,7 @@ async def confirm_return(
         aggregate_type="extracted_return",
         aggregate_id=extracted.id,
         payload={
-            "snapshot_id": snapshot.id,
+            "snapshot_id": str(snapshot.id),
             "total_tax_cents": result.total_tax_cents,
             "reconciliation": [item.model_dump() for item in result.reconciliation],
         },

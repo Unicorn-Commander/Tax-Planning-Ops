@@ -89,10 +89,33 @@ async def persist_strategist_run(
         db, workspace_id=workspace_id, tax_year_id=tax_year_id, settings=settings
     )
 
+    # TPO-F92-CONFIRM: a replayed run (double-click, retried request) must not
+    # spawn a second StrategistRun row or a second draft version. The
+    # strategist's output is deterministic for a given (snapshot, fields,
+    # bracket set) — the inputs the engine reads — so a run already persisted
+    # against the latest snapshot with the same payload_hash is a replay of
+    # this exact computation: return it, skip the insert.
+    latest_snapshot_id = await _latest_snapshot_id(db, tax_year_id)
+    if latest_snapshot_id is not None:
+        previous_run = await db.scalar(
+            select(StrategistRun)
+            .where(
+                StrategistRun.workspace_id == workspace_id,
+                StrategistRun.client_tax_year_id == tax_year_id,
+                StrategistRun.snapshot_id == latest_snapshot_id,
+            )
+            .order_by(StrategistRun.created_at.desc(), StrategistRun.id.desc())
+        )
+        if (
+            previous_run is not None
+            and previous_run.payload_hash
+            == compute_payload_hash(result["findings"], result["memo"])
+        ):
+            return previous_run
+
     run = StrategistRun(
         workspace_id=workspace_id,
         client_tax_year_id=tax_year_id,
-        snapshot_id=await _latest_snapshot_id(db, tax_year_id),
         findings=result["findings"],
         memo_text=result["memo"],
         current_total_tax_cents=result["current_total_tax_cents"],
@@ -103,6 +126,7 @@ async def persist_strategist_run(
         disclaimer=result["disclaimer"],
         payload_hash=compute_payload_hash(result["findings"], result["memo"]),
         actor_uc_uid=actor_uc_uid,
+        snapshot_id=latest_snapshot_id,
     )
     db.add(run)
     await db.flush()

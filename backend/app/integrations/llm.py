@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import re
+import uuid
 from typing import Any
 
 import httpx
@@ -64,6 +65,14 @@ async def chat(
         # Qwen3 thinking off (llama.cpp --jinja honors this) → faster, clean
         # output. ~0.8s vs 1.4s for gemma4 on 1040 structuring, equally exact.
         payload["chat_template_kwargs"] = {"enable_thinking": False}
+    # TPO-F92-LLM-IDEM: one idempotency key per logical call, generated once
+    # before the retry loop. Every attempt (first and retry) carries the SAME
+    # key so a gateway that dedupes on Idempotency-Key sees one logical call,
+    # not N. The key is a random uuid4 hex (32 chars), NOT derived from the
+    # payload: a digest would collide across distinct calls with identical
+    # bodies, silently dropping the second call's billing/response.
+    idempotency_key = uuid.uuid4().hex
+    headers["Idempotency-Key"] = idempotency_key
     last_exc: Exception | None = None
     for attempt in range(_MAX_ATTEMPTS):
         try:

@@ -125,6 +125,8 @@ class Settings(BaseSettings):
     LLM_VISION_GATEWAY_URL: str = ""  # falls back to LLM_GATEWAY_URL when empty
     LLM_VISION_MODEL: str = "qwen3.6-vision"
     OCR_RENDER_DPI: int = 200
+    OCR_MAX_PAGES: int = 10
+    OCR_TIMEOUT_SECONDS: float = 120.0
 
     # Alt image tier: a traditional OCR microservice (PaddleOCR/docTR on the
     # GTX 1070). POSTs page images, returns text → fed to LLM_OCR_MODEL.
