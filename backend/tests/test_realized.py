@@ -151,6 +151,9 @@ class _ReconcileSession:
     async def scalar(self, _stmt: Any) -> Any:
         return None  # no prior audit event
 
+    async def execute(self, _stmt: Any, *_a: Any, **_k: Any) -> Any:
+        return None  # pg_advisory_xact_lock (TPO-TWICE-F1) is a no-op here
+
     def add(self, obj: Any) -> None:
         self.added.append(obj)
 
