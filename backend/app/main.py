@@ -39,6 +39,7 @@ from app.core.auth import JWTAuthMiddleware
 from app.core.config import get_settings
 from app.db.session import close_db
 from app.integrations.control_plane import log_entitlement_config
+from app.middleware.security_headers import SecurityHeadersMiddleware
 from app.middleware.upload_cap import UploadCapMiddleware
 from app.oauth_discovery import MCPPathCORSMiddleware
 from app.oauth_discovery import router as oauth_discovery_router
@@ -94,6 +95,10 @@ def create_app() -> FastAPI:
     # Outermost: MCP preflight and disallowed Origin are answered before auth.
     # Added last so Starlette runs it first.
     app.add_middleware(MCPPathCORSMiddleware)
+    # Outermost of all (TPO-F90-NOSNIFF): every response — including the
+    # 401/403/404/413 answers the auth and upload-cap middleware produce —
+    # carries the nosniff / referrer / framing defenses.
+    app.add_middleware(SecurityHeadersMiddleware)
     # Public OAuth metadata. JWTAuthMiddleware skips this prefix.
     app.include_router(oauth_discovery_router)
     app.include_router(agents_router, prefix="/api/v1")
