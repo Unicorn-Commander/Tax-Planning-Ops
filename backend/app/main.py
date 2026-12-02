@@ -39,6 +39,7 @@ from app.api.tasks import router as tasks_router
 from app.api.workspaces import router as workspaces_router
 from app.core.auth import JWTAuthMiddleware
 from app.core.config import Settings, get_settings
+from app.core.log_redact import attach_redaction
 from app.db.session import close_db
 from app.integrations.control_plane import log_entitlement_config, log_tpo_controls
 from app.middleware.security_headers import SecurityHeadersMiddleware
@@ -78,6 +79,18 @@ def _configure_app_logging(settings: Settings) -> None:
             logging.Formatter("%(levelname)s %(name)s %(message)s")
         )
         app_logger.addHandler(handler)
+    # TPO-LOGLEAK-1: mask the sign-in code and other secrets on every handler
+    # that can print them (uvicorn's handlers exist already under the
+    # entrypoint, whose dictConfig runs before this import).
+    attach_redaction(
+        logging.getLogger("uvicorn.access"),
+        logging.getLogger("uvicorn"),
+        logging.getLogger("uvicorn.error"),
+        app_logger,
+    )
+    # TPO-LOGLEAK-1b: these log request URLs at INFO.
+    for noisy in ("httpx", "httpcore", "urllib3", "requests"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 def create_app() -> FastAPI:
