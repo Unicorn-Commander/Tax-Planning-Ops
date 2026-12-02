@@ -23,7 +23,7 @@ from typing import Any
 import httpx
 
 from app.core.config import Settings
-from app.integrations.llm import chat, chat_json, image_part, llm_enabled
+from app.integrations.llm import chat, chat_json, describe_exc, image_part, llm_enabled
 
 logger = logging.getLogger("tax_planning_ops.ocr")
 
@@ -146,7 +146,7 @@ async def _ocr_service_text(
                     raise ValueError("'text' is not a string")
                 chunks.append(text)
             except (httpx.HTTPError, ValueError) as exc:
-                logger.warning("ocr service page %d failed: %s", i, exc)
+                logger.warning("ocr service page %d failed: %s", i, describe_exc(exc))
                 page_errors.append(i)
     return "\n".join(chunks).strip(), page_errors
 

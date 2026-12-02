@@ -67,3 +67,34 @@ def test_filter_never_raises():
 
     rec = _record("tax_planning_ops", "v %s", (Boom(),))
     assert RedactionFilter().filter(rec) is True
+
+
+def test_describe_exc_hides_url_keeps_status():
+    import httpx
+
+    from app.integrations.llm import describe_exc
+
+    req = httpx.Request("GET", "https://example.com/v1?key=SECRET1")
+    err = httpx.ConnectError("boom https://example.com/v1?key=SECRET1", request=req)
+    assert describe_exc(err) == "ConnectError"
+    resp = httpx.Response(502, request=req)
+    st = httpx.HTTPStatusError("bad https://example.com/v1?key=SECRET1", request=req, response=resp)
+    assert describe_exc(st) == "HTTPStatusError status=502"
+    assert describe_exc(None) == "None"
+
+
+def test_app_logging_quiets_http_clients_and_attaches_filter():
+    from app.core.config import get_settings
+    from app.main import _configure_app_logging
+
+    uv = logging.getLogger("uvicorn.access")
+    h = logging.StreamHandler(io.StringIO())
+    uv.addHandler(h)
+    try:
+        _configure_app_logging(get_settings())
+        _configure_app_logging(get_settings())
+        for n in ("httpx", "httpcore", "urllib3", "requests"):
+            assert logging.getLogger(n).level == logging.WARNING
+        assert sum(isinstance(f, RedactionFilter) for f in h.filters) == 1
+    finally:
+        uv.removeHandler(h)

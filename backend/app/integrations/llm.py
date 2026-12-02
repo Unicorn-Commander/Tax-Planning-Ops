@@ -20,6 +20,18 @@ from app.core.config import Settings
 
 logger = logging.getLogger("tax_planning_ops.llm")
 
+
+def describe_exc(exc: BaseException | None) -> str:
+    """TPO-LOGLEAK-1b: log-safe exception text. str(exc) of an httpx error
+    embeds the request URL (which can carry a key or token), so log only the
+    type name and, for an HTTP status error, the status code."""
+    if exc is None:
+        return "None"
+    name = type(exc).__name__
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"{name} status={exc.response.status_code}"
+    return name
+
 # A swap-on-demand backend (llama-swap) returns 502/503 for the first request
 # while it cold-loads a model (~6s for the 35B vision model). Retry a couple
 # times with backoff so async OCR jobs ride through the load instead of failing.
@@ -105,7 +117,7 @@ async def chat(
         except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
             last_exc = exc
             break
-    logger.warning("llm chat failed (%s): %s", model, last_exc)
+    logger.warning("llm chat failed (%s): %s", model, describe_exc(last_exc))
     return None
 
 
