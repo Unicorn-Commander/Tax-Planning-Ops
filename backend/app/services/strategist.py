@@ -27,6 +27,7 @@ from app.engines.state_tax import StateTaxInput, calculate_state_tax
 from app.integrations.llm import chat, llm_enabled, strip_think
 from app.models.client import Client
 from app.models.tax_year import ClientTaxYear, TaxSituationSnapshot
+from app.schemas.profile import PROFILE_NOTES_MAX_CHARS
 from app.services.entities import (
     aggregate_for_comprehensive,
     business_for_comprehensive,
@@ -140,6 +141,20 @@ def _source_documents_block(tax_year: ClientTaxYear) -> str:
     )
 
 
+# TPO-LR-A: hard ceiling on the assembled strategist prompt (chars). Inputs
+# are individually capped; this is the outer bound so no combination of
+# sections can grow the prompt past a known size. Truncation here is marked,
+# never silent.
+_MAX_PROMPT_CHARS = 24_000
+_PROMPT_TRUNCATION_MARKER = "\n[…prompt truncated at the size cap]"
+
+
+def _cap_prompt(prompt: str) -> str:
+    if len(prompt) <= _MAX_PROMPT_CHARS:
+        return prompt
+    return prompt[: _MAX_PROMPT_CHARS - len(_PROMPT_TRUNCATION_MARKER)] + _PROMPT_TRUNCATION_MARKER
+
+
 async def _author_memo(
     client_name: str,
     situation: str,
@@ -185,6 +200,7 @@ async def _author_memo(
         "on it. Do not promise outcomes.\n\n"
         "COMPUTED FINDINGS (authoritative):\n" + "\n".join(lines) + "\n\nWrite the memo now."
     )
+    prompt = _cap_prompt(prompt)
     reply = await chat(
         settings, [{"role": "user", "content": prompt}],
         model=settings.LLM_TEXT_MODEL, max_tokens=1400, no_think=True,
@@ -237,7 +253,14 @@ def _objectives_block(profile: Any) -> str:
     if profile.business_succession != "none":
         parts.append(f"Business succession: {profile.business_succession.replace('_', ' ')}.")
     if profile.notes:
-        parts.append(f"Advisor notes: {profile.notes}")
+        # TPO-LR-A: writes are capped at PROFILE_NOTES_MAX_CHARS, but a row
+        # stored before the cap existed must still not blow up the prompt —
+        # cap the ASSEMBLY with a visible marker (stored data is never
+        # silently rewritten).
+        notes = profile.notes
+        if len(notes) > PROFILE_NOTES_MAX_CHARS:
+            notes = notes[:PROFILE_NOTES_MAX_CHARS] + " […notes truncated: exceeded cap]"
+        parts.append(f"Advisor notes: {notes}")
     return " ".join(parts)
 
 

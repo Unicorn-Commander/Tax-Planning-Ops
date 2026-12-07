@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 PrimaryObjective = Literal[
     "minimize_current_tax",
@@ -23,6 +23,12 @@ RiskTolerance = Literal["conservative", "moderate", "aggressive"]
 CashFlowSensitivity = Literal["low", "medium", "high"]
 BusinessSuccession = Literal["none", "sell_external", "transfer_family", "esop", "undecided"]
 
+# TPO-LR-A: advisor notes go verbatim into the strategist LLM prompt, so the
+# field is capped on write (an over-long value is a 422, never silently
+# truncated in storage). Prompt assembly caps again for rows stored before
+# the cap existed.
+PROFILE_NOTES_MAX_CHARS = 4000
+
 
 class PlanningProfileIn(BaseModel):
     primary_objective: PrimaryObjective = "no_preference"
@@ -40,7 +46,7 @@ class PlanningProfileIn(BaseModel):
     cash_flow_sensitivity: CashFlowSensitivity = "medium"
     education_funding: bool = False
     business_succession: BusinessSuccession = "none"
-    notes: str | None = None
+    notes: str | None = Field(default=None, max_length=PROFILE_NOTES_MAX_CHARS)
 
 
 class PlanningProfileOut(PlanningProfileIn):
