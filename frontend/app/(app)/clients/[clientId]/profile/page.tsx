@@ -277,6 +277,9 @@ export default function GoalsTab() {
               <textarea
                 value={p.notes ?? ""}
                 onChange={(e) => set("notes", e.target.value || null)}
+                // Mirrors PROFILE_NOTES_MAX_CHARS backend-side (TPO-LR r2-D):
+                // the advisor hits the limit in the UI, not a raw 422 on save.
+                maxLength={4000}
                 rows={3}
                 placeholder="Anything else that should shape the plan…"
                 className="w-full rounded-[var(--radius-md)] border border-line bg-surface px-3 py-2 text-[14px] text-ink outline-none focus:border-primary"
