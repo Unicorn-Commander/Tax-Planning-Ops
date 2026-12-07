@@ -27,6 +27,7 @@ from app.engines.state_tax import StateTaxInput, calculate_state_tax
 from app.integrations.llm import chat, llm_enabled, strip_think
 from app.models.client import Client
 from app.models.tax_year import ClientTaxYear, TaxSituationSnapshot
+from app.schemas.profile import PROFILE_NOTES_MAX_CHARS
 from app.services.entities import (
     aggregate_for_comprehensive,
     business_for_comprehensive,
@@ -140,6 +141,28 @@ def _source_documents_block(tax_year: ClientTaxYear) -> str:
     )
 
 
+# TPO-LR-A: hard ceiling on the assembled strategist prompt (chars). Inputs
+# are individually capped; this is the outer bound so no combination of
+# sections can grow the prompt past a known size. Truncation here is marked,
+# never silent.
+_MAX_PROMPT_CHARS = 24_000
+_PROMPT_TRUNCATION_MARKER = "\n[…context truncated at the size cap]"
+
+
+def _fit_context(context: str, budget: int) -> str:
+    """TPO-LR r2-B: fit the free-text context (situation, return block,
+    objectives/notes, trajectory, source documents) into the space the
+    prompt cap leaves around the fixed parts. Only the context is trimmed —
+    the instruction paragraph, the COMPUTED FINDINGS and the closing line
+    live outside it and are never dropped, so an over-long prompt still
+    carries the authoritative figures. Trimming is marked, never silent."""
+    if budget >= len(context):
+        return context
+    if budget <= len(_PROMPT_TRUNCATION_MARKER):
+        return _PROMPT_TRUNCATION_MARKER.strip()
+    return context[: budget - len(_PROMPT_TRUNCATION_MARKER)] + _PROMPT_TRUNCATION_MARKER
+
+
 async def _author_memo(
     client_name: str,
     situation: str,
@@ -171,10 +194,12 @@ async def _author_memo(
         context_sections += ["", "INCOME TRAJECTORY:", trajectory_summary]
     if source_documents_block:
         context_sections += ["", source_documents_block]
-    prompt = (
-        f"You are a tax-planning advisor writing a concise working memo for {client_name}.\n"
-        + "\n".join(context_sections)
-        + "\n\n"
+    # TPO-LR r2-B: the prompt is head + context + tail. On overflow only the
+    # context is trimmed (marked); the tail — instruction paragraph, COMPUTED
+    # FINDINGS and the closing line — always reaches the model intact.
+    head = f"You are a tax-planning advisor writing a concise working memo for {client_name}.\n"
+    tail = (
+        "\n\n"
         "Below are findings already computed by the firm's tax engine. Use ONLY these "
         "dollar figures; never invent, round differently, or alter a number. Write a "
         "prioritized memo (3-6 short sections) that is SPECIFIC to this client: explicitly "
@@ -185,6 +210,8 @@ async def _author_memo(
         "on it. Do not promise outcomes.\n\n"
         "COMPUTED FINDINGS (authoritative):\n" + "\n".join(lines) + "\n\nWrite the memo now."
     )
+    context = _fit_context("\n".join(context_sections), _MAX_PROMPT_CHARS - len(head) - len(tail))
+    prompt = head + context + tail
     reply = await chat(
         settings, [{"role": "user", "content": prompt}],
         model=settings.LLM_TEXT_MODEL, max_tokens=1400, no_think=True,
@@ -237,7 +264,14 @@ def _objectives_block(profile: Any) -> str:
     if profile.business_succession != "none":
         parts.append(f"Business succession: {profile.business_succession.replace('_', ' ')}.")
     if profile.notes:
-        parts.append(f"Advisor notes: {profile.notes}")
+        # TPO-LR-A: writes are capped at PROFILE_NOTES_MAX_CHARS, but a row
+        # stored before the cap existed must still not blow up the prompt —
+        # cap the ASSEMBLY with a visible marker (stored data is never
+        # silently rewritten).
+        notes = profile.notes
+        if len(notes) > PROFILE_NOTES_MAX_CHARS:
+            notes = notes[:PROFILE_NOTES_MAX_CHARS] + " […notes truncated: exceeded cap]"
+        parts.append(f"Advisor notes: {notes}")
     return " ".join(parts)
 
 

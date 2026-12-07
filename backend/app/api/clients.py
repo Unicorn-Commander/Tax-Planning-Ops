@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -57,7 +57,9 @@ async def get_overview(
 @router.get("/tax-years/{tax_year_id}/analysis")
 async def get_analysis(
     tax_year_id: UUID,
-    horizon_years: int = 5,
+    # TPO-LR-B: bounded so one request cannot ask for an unbounded multi-year
+    # projection (memory/CPU). Out of range is a 422, never a silent clamp.
+    horizon_years: int = Query(5, ge=1, le=20),
     ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
     db: AsyncSession = Depends(get_tenant_db),
 ) -> dict[str, Any]:

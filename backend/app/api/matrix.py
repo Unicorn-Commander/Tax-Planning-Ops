@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import require_scopes
@@ -14,7 +14,9 @@ router = APIRouter(prefix="/agents", tags=["matrix"])
 
 @router.get("/matrix", response_model=MatrixOut)
 async def get_matrix(
-    limit: int = 50,
+    # TPO-LR-B: the matrix builds one row per client across every strategy
+    # category; an uncapped limit is a memory/CPU door. 422, not a clamp.
+    limit: int = Query(50, ge=1, le=200),
     ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
     db: AsyncSession = Depends(get_tenant_db),
 ) -> MatrixOut:

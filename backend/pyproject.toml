@@ -42,6 +42,7 @@ module = [
     "jose",
     "jose.*",
     "boto3",
+    "botocore.*",
     "fitz",
     "pypdf",
 ]
