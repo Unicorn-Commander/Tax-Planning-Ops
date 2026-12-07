@@ -36,7 +36,9 @@ class ScenarioRecomputeOut(BaseModel):
 class EMRSweepIn(BaseModel):
     start_cents: int | None = None  # default: the field's current value
     step_cents: int = 500_000
-    steps: int = 40
+    # TPO-LR-B: every step is a full engine recompute; an uncapped count is a
+    # CPU door. Out of range is a 422, never a silent clamp.
+    steps: int = Field(40, ge=1, le=200)
     field: str = "wages_cents"
 
 
