@@ -22,7 +22,14 @@ _NO_STORAGE_WARNED = False
 # TPO-LR-C: the boto3 call is synchronous and used to run with botocore's
 # default (effectively unbounded on a stalled socket) timeouts, ON the event
 # loop, from the 1040 upload and the plan-PDF paths. Bound it: a stalled
-# Garage must fail the request in seconds, not freeze the worker.
+# Garage now FAILS in a bounded time instead of hanging forever, and the
+# call runs off the event loop (to_thread below), so other requests keep
+# being served either way.
+# TPO-LR r2-C: the real worst case, stated honestly — per attempt up to
+# connect_timeout + read_timeout = 35 s, across max_attempts=3 attempts plus
+# botocore standard-mode backoff between them: roughly 2 minutes before the
+# request fails. That is bounded (the old code was not) and off the loop;
+# tightening it further is a tuning call, not a correctness fix.
 _S3_CONNECT_TIMEOUT_SECONDS = 5
 _S3_READ_TIMEOUT_SECONDS = 30
 _S3_MAX_RETRIES = 3
