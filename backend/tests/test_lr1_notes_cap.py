@@ -188,6 +188,64 @@ def test_notes_at_the_cap_pass_through_the_block_untouched() -> None:
     assert "truncated" not in block
 
 
+async def _capture_oversized_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> str:
+    captured: list[str] = []
+
+    async def _fake_chat(
+        _settings: Any, messages: list[dict[str, str]], **_kwargs: Any
+    ) -> str:
+        captured.append(messages[0]["content"])
+        return "memo"
+
+    monkeypatch.setattr(strategist_mod, "chat", _fake_chat)
+    monkeypatch.setattr(strategist_mod, "llm_enabled", lambda _settings: True)
+    settings = SimpleNamespace(LLM_TEXT_MODEL="fictional-model")
+    findings = [
+        {
+            "category": "retirement",
+            "title": "Fill the current bracket with a Roth conversion",
+            "recommended_action": "convert 25,000 dollars",
+            "estimated_impact_cents": 4_200_000,
+            "impact_kind": "savings",
+            "citation": "IRC §408A",
+            "caveat": "Pay the conversion tax from outside the IRA.",
+        }
+    ]
+    await strategist_mod._author_memo(
+        "Fictional Client",
+        "situation",
+        findings,
+        settings,
+        objectives_block="O" * (10 * strategist_mod._MAX_PROMPT_CHARS),
+        trajectory_summary="T" * (5 * strategist_mod._MAX_PROMPT_CHARS),
+        return_block="return block",
+        source_documents_block="S" * (5 * strategist_mod._MAX_PROMPT_CHARS),
+    )
+    assert len(captured) == 1
+    return captured[0]
+
+
+async def test_oversized_context_keeps_findings_and_closing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TPO-LR r2-B: an over-long prompt must trim the free-text context,
+    never the tail — the COMPUTED FINDINGS and the closing instruction are
+    what make the memo authoritative, so they must survive the cap."""
+    prompt = await _capture_oversized_prompt(monkeypatch)
+    assert len(prompt) <= strategist_mod._MAX_PROMPT_CHARS
+    assert prompt.endswith("Write the memo now.")
+    assert "COMPUTED FINDINGS (authoritative):" in prompt
+    assert "Fill the current bracket with a Roth conversion" in prompt
+    assert "$42,000" in prompt
+    assert strategist_mod._PROMPT_TRUNCATION_MARKER.strip() in prompt
+    # The marker sits in the trimmed context, BEFORE the instruction tail.
+    assert prompt.index(strategist_mod._PROMPT_TRUNCATION_MARKER.strip()) < prompt.index(
+        "COMPUTED FINDINGS (authoritative):"
+    )
+
+
 async def test_assembled_prompt_never_exceeds_the_cap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -146,13 +146,21 @@ def _source_documents_block(tax_year: ClientTaxYear) -> str:
 # sections can grow the prompt past a known size. Truncation here is marked,
 # never silent.
 _MAX_PROMPT_CHARS = 24_000
-_PROMPT_TRUNCATION_MARKER = "\n[…prompt truncated at the size cap]"
+_PROMPT_TRUNCATION_MARKER = "\n[…context truncated at the size cap]"
 
 
-def _cap_prompt(prompt: str) -> str:
-    if len(prompt) <= _MAX_PROMPT_CHARS:
-        return prompt
-    return prompt[: _MAX_PROMPT_CHARS - len(_PROMPT_TRUNCATION_MARKER)] + _PROMPT_TRUNCATION_MARKER
+def _fit_context(context: str, budget: int) -> str:
+    """TPO-LR r2-B: fit the free-text context (situation, return block,
+    objectives/notes, trajectory, source documents) into the space the
+    prompt cap leaves around the fixed parts. Only the context is trimmed —
+    the instruction paragraph, the COMPUTED FINDINGS and the closing line
+    live outside it and are never dropped, so an over-long prompt still
+    carries the authoritative figures. Trimming is marked, never silent."""
+    if budget >= len(context):
+        return context
+    if budget <= len(_PROMPT_TRUNCATION_MARKER):
+        return _PROMPT_TRUNCATION_MARKER.strip()
+    return context[: budget - len(_PROMPT_TRUNCATION_MARKER)] + _PROMPT_TRUNCATION_MARKER
 
 
 async def _author_memo(
@@ -186,10 +194,12 @@ async def _author_memo(
         context_sections += ["", "INCOME TRAJECTORY:", trajectory_summary]
     if source_documents_block:
         context_sections += ["", source_documents_block]
-    prompt = (
-        f"You are a tax-planning advisor writing a concise working memo for {client_name}.\n"
-        + "\n".join(context_sections)
-        + "\n\n"
+    # TPO-LR r2-B: the prompt is head + context + tail. On overflow only the
+    # context is trimmed (marked); the tail — instruction paragraph, COMPUTED
+    # FINDINGS and the closing line — always reaches the model intact.
+    head = f"You are a tax-planning advisor writing a concise working memo for {client_name}.\n"
+    tail = (
+        "\n\n"
         "Below are findings already computed by the firm's tax engine. Use ONLY these "
         "dollar figures; never invent, round differently, or alter a number. Write a "
         "prioritized memo (3-6 short sections) that is SPECIFIC to this client: explicitly "
@@ -200,7 +210,8 @@ async def _author_memo(
         "on it. Do not promise outcomes.\n\n"
         "COMPUTED FINDINGS (authoritative):\n" + "\n".join(lines) + "\n\nWrite the memo now."
     )
-    prompt = _cap_prompt(prompt)
+    context = _fit_context("\n".join(context_sections), _MAX_PROMPT_CHARS - len(head) - len(tail))
+    prompt = head + context + tail
     reply = await chat(
         settings, [{"role": "user", "content": prompt}],
         model=settings.LLM_TEXT_MODEL, max_tokens=1400, no_think=True,
