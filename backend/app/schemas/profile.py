@@ -55,3 +55,9 @@ class PlanningProfileOut(PlanningProfileIn):
     id: UUID
     workspace_id: UUID
     client_id: UUID
+    # TPO-LR r2-A: the write cap belongs on the INPUT model only. A row
+    # stored before the cap existed must still be readable (the advisor
+    # needs the full notes to shorten them), so the response model re-
+    # declares notes WITHOUT max_length; inheriting the input cap made
+    # GET planning-profile answer 500 on such a row.
+    notes: str | None = None

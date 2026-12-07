@@ -86,6 +86,58 @@ def test_put_planning_profile_accepts_notes_at_the_cap(monkeypatch: pytest.Monke
     assert resp.status_code == 200, resp.text
 
 
+def _legacy_profile(notes: str) -> Any:
+    return SimpleNamespace(
+        id=uuid4(),
+        workspace_id=UUID(AUTH["X-Workspace-Id"]),
+        client_id=UUID(CLIENT_ID),
+        primary_objective="no_preference",
+        retirement_target_year=None,
+        liquidity_event="none",
+        liquidity_event_year=None,
+        liquidity_event_amount_cents=0,
+        charitable_intent="none",
+        annual_giving_cents=0,
+        estate_priority="none",
+        planned_relocation_state=None,
+        relocation_year=None,
+        roth_preference="no_preference",
+        risk_tolerance="moderate",
+        cash_flow_sensitivity="medium",
+        education_funding=False,
+        business_succession="none",
+        notes=notes,
+    )
+
+
+def test_get_returns_full_notes_of_a_legacy_over_cap_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TPO-LR r2-A: a row stored before the cap existed (5000 chars) must
+    still load — the response model is unbounded, so GET answers 200 with
+    the full notes and the advisor can shorten them."""
+    client = _client(monkeypatch)
+    legacy_notes = "L" * (PROFILE_NOTES_MAX_CHARS + 1000)
+
+    async def _get_profile(*_args: Any, **_kwargs: Any) -> Any:
+        return _legacy_profile(legacy_notes)
+
+    monkeypatch.setattr(profile_api, "get_profile", _get_profile)
+    resp = client.get(
+        f"/api/v1/clients/{CLIENT_ID}/planning-profile", headers=AUTH
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["notes"] == legacy_notes
+
+
+def test_put_still_refuses_notes_above_the_cap_of_5000_chars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _client(monkeypatch)
+    resp = _put_notes(client, "x" * 5000)
+    assert resp.status_code == 422, resp.text
+
+
 def test_objectives_block_caps_legacy_notes_with_a_marker() -> None:
     profile = SimpleNamespace(
         primary_objective="minimize_current_tax",
