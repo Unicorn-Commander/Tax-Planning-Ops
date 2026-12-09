@@ -11,7 +11,7 @@ Part of [Unicorn Commander](https://unicorncommander.ai). Licensed under Apache-
 ## What it does today
 
 - **A client book with plans.** Create clients, upload a filed Form 1040 PDF, confirm it into a locked base snapshot, and open a target-year plan with recomputed snapshots, implementation tasks, and realized outcomes (`backend/app/services/clients.py`, `lifecycle.py`, `plans.py`, `tasks.py`, `realized.py`).
-- **Federal and state planning engines.** 21 engine modules compute Form 1040 tax (ordinary, preferential gains, NIIT, additional Medicare), a comprehensive pass-through household (K-1s, S corp, rentals, AMT, QBI, self-employment tax), a C corporation view, quarterly safe-harbor estimates, charitable bunching, multi-year projections, and Roth conversion and S corporation compensation searches (`backend/app/engines/`, tested in `backend/tests/`). State tax configs cover all 50 states and DC, several with simplified rules (`backend/app/state_configs.py`, `state_brackets.py`, `backend/tests/test_state_configs.py`).
+- **Federal and state planning engines.** 21 engine modules compute Form 1040 tax (ordinary, preferential gains, NIIT, additional Medicare), a comprehensive pass-through household (K-1s, S corp, rentals, AMT, QBI, self-employment tax), a C corporation view, quarterly safe-harbor estimates, charitable bunching, multi-year projections, and Roth conversion and S corporation compensation searches (`backend/app/engines/`, tested in `backend/tests/`). State tax configs cover 51 jurisdictions (all 50 states and DC), several with simplified rules (`backend/app/state_configs.py`, `state_brackets.py`; `backend/tests/test_state_configs.py` asserts the 51).
 - **A strategy library with an explicit ROI method.** Each catalog row prices savings as `amount x effective rate`, `amount x custom rate`, or a manual figure; adding a strategy to a plan is a separate, scoped action (`backend/app/engines/strategy_roi.py`, `backend/app/services/strategies.py`).
 - **An AI strategist you can watch.** A console run streams plan steps, engine calls, findings, and a draft memo over server-sent events; every figure comes from the engines, and signing a memo seals a content hash onto the audit journal (`backend/app/api/stream.py`, `backend/app/services/memo.py`). Without an LLM gateway configured, structured findings still return and the narrative is omitted.
 - **MCP for agents, two ways.** A stdio MCP server exposes 31 tools that proxy the REST API (`mcp/server.py`, `mcp/tools.json`), and the API itself serves the same tool registry as JSON-RPC 2.0 at `POST /api/v1/mcp`, authenticated with durable `tpo_pat_` personal access tokens minted at `/api/v1/auth/pats` (`backend/app/api/mcp.py`, `backend/app/security/pat.py`). The server computes no tax; the API re-applies auth, scopes and row-level security on every call.
@@ -23,7 +23,7 @@ What is early: the Form 2210 underpayment engine exists with tests but the seaso
 
 ## Part of Unicorn Commander
 
-Tax-Planning-Ops is one app of an open-source suite called Unicorn Commander. The suite shares one Keycloak sign-in (realm `uchub`, scopes `taxplan:advisor` and `taxplan:admin`), and every app works with AI agents through MCP. An optional entitlement check asks Ops-Center whether the caller's organisation has `tax_ops_access` before granting workspace access (`backend/app/integrations/control_plane.py`, `ENTITLEMENT_CHECK_ENABLED` in `backend/app/core/config.py`). An optional read pulls profit and loss from [Accounting-Ops](https://github.com/Unicorn-Commander/Accounting-Ops) for a linked business entity (`backend/app/integrations/accounting_ops.py`, off by default).
+Tax-Planning-Ops is one app of an open-source suite called Unicorn Commander. The suite shares one Keycloak sign-in (realm `uchub`, scopes `taxplan:advisor` and `taxplan:admin`), and Tax-Planning-Ops works with AI agents through MCP. An optional entitlement check asks Ops-Center whether the caller's organisation has `tax_ops_access` before granting workspace access (`backend/app/integrations/control_plane.py`, `ENTITLEMENT_CHECK_ENABLED` in `backend/app/core/config.py`). An optional read pulls profit and loss from [Accounting-Ops](https://github.com/Unicorn-Commander/Accounting-Ops) for a linked business entity (`backend/app/integrations/accounting_ops.py`, off by default).
 
 ## Run it yourself
 
@@ -49,10 +49,11 @@ export RUNTIME_DB_PASSWORD='<runtime-password>'
 export DATABASE_URL='postgresql+asyncpg://tax_planning_ops_app:<runtime-password>@localhost:55432/tax_planning_ops'
 
 ./.venv/bin/python -m app.db.bootstrap   # creates the NOBYPASSRLS app role, runs Alembic
-ENV=dev STANDALONE_MODE=true ./.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+ENV=dev STANDALONE_MODE=true ENTITLEMENT_CHECK_ENABLED=false \
+  ./.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-Standalone mode accepts any bearer token for local use and refuses to start when `ENV=prod` (`backend/app/core/config.py`). Then the UI:
+Standalone mode accepts any bearer token for local use and refuses to start when `ENV=prod` (`backend/app/core/config.py`). The entitlement check is on by default (`ENTITLEMENT_CHECK_ENABLED` in `backend/app/core/config.py`) and answers 403 with no Ops-Center configured (`backend/app/core/auth.py`, `backend/app/integrations/control_plane.py`), so the run line turns it off since there is no Ops-Center locally. Then the UI:
 
 ```bash
 cd frontend
@@ -82,13 +83,13 @@ Work is grouped into workspaces; users join a workspace through membership rows 
 
 ## Hosted version
 
-Hosted by Magic Unicorn at [https://unicorncommander.ai](https://unicorncommander.ai) (a Free account is open now).
+Hosted by Magic Unicorn at [https://unicorncommander.ai](https://unicorncommander.ai), where a Free account is open.
 
 ## Contributing and security
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) first: engine math lands in `backend/app/engines/` as a pure function with a test, and CI runs `ruff`, `mypy`, `pytest` (98 backend test modules, plus an integration-marked RLS suite against a real Postgres), the MCP server tests, and the frontend `lint` and `build`.
 
-Security reports go to support@unicorncommander.ai, or use GitHub private vulnerability reporting as described in [SECURITY.md](SECURITY.md). Please do not include a real tax return in a report.
+Report security issues privately as described in [SECURITY.md](SECURITY.md). Please do not include a real tax return in a report.
 
 ## Licence
 
