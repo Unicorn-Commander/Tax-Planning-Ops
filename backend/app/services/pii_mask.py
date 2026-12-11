@@ -11,6 +11,12 @@ Rules:
     is part of a larger word, e.g. rou-TIN-g, is not a TIN-class key);
   * a PII-class VALUE is any string, at any depth, containing a 9-digit
     SSN/EIN shape (``nnn-nn-nnnn``, ``nn-nnnnnnn`` or nine bare digits);
+    B-1 (review 4621): the separators between the digit groups may be spaces,
+    dots, hyphens, en/em dashes or underscores, and the run may be glued to
+    letters (``SSN900001234``) - detection uses digit lookarounds, not ``\\b``;
+    9-digit int/float VALUES are shape-masked under any key, and every leaf
+    under a PII-class key (however deep, through containers and lists) is
+    masked with ``mask_pii_value``, not just shape-scanned;
   * masked forms keep the LAST FOUR digits only: ``***-**-1234`` for an
     SSN-class value, ``**-***1234`` for an EIN-class value; a PII-class key
     whose value carries no recognizable shape is reduced to last-4 too;
@@ -25,10 +31,14 @@ from typing import Any
 
 _PII_KEY_RE = re.compile(r"ssn|ein|taxpayer|social|(?:^|[^a-z0-9])tin(?:[^a-z0-9]|$)")
 _BANK_KEY_RE = re.compile(r"(?:^|[^a-z0-9])(account|routing|aba)(?:[^a-z0-9]|$)|acct")
-# 9-digit shapes: nnn-nn-nnnn (SSN) and nnnnnnnnn; nn-nnnnnnn (EIN) is the
-# second pass, after the SSN pattern so a bare 9-digit run never reads as EIN.
-_SSN_SHAPE_RE = re.compile(r"\b(\d{3})-?(\d{2})-?(\d{4})\b")
-_EIN_SHAPE_RE = re.compile(r"\b(\d{2})-?(\d{7})\b")
+# B-1 (review 4621): a 9-digit run is found with digit lookarounds (NOT ``\b``,
+# which does not fire between word characters, so ``SSN900001234`` and
+# ``id_900001234`` slipped through) and any of these separators between the
+# groups: whitespace, dot, hyphen, en/em dash, underscore. The EIN pass runs
+# after the SSN pass so a bare 9-digit run never reads as EIN.
+_SEP = r"[\s.\-\u2013\u2014_]"
+_SSN_SHAPE_RE = re.compile(rf"(?<!\d)(\d{{3}}){_SEP}?(\d{{2}}){_SEP}?(\d{{4}})(?!\d)")
+_EIN_SHAPE_RE = re.compile(rf"(?<!\d)(\d{{2}}){_SEP}?(\d{{7}})(?!\d)")
 
 
 def is_pii_key(key: str) -> bool:
@@ -62,33 +72,49 @@ def mask_pii_value(value: Any) -> str:
     return "*" * max(len(text), 1)
 
 
-def mask_json(data: Any, *, bank_keys: bool = False) -> Any:
+def _nine_digit_number(data: int | float) -> bool:
+    """True when the integer part of a JSON number has exactly 9 digits (the
+    SSN/EIN digit count) - the B-1 shape for values a JSON writer emitted as
+    numbers, where no separator can help a scanner spot them."""
+    digits = str(abs(int(data)))
+    return len(digits) == 9
+
+
+def mask_json(data: Any, *, bank_keys: bool = False, _pii_subtree: bool = False) -> Any:
     """Return a masked deep copy of a JSON-ish structure: PII-class keys (and
     bank-class keys when asked) get ``mask_pii_value``; every other string at
-    any depth gets ``mask_text``. The input is never mutated."""
+    any depth gets ``mask_text``; 9-digit numbers get masked under ANY key.
+    B-1 (review 4621): the "under a PII key" verdict is carried DOWN into
+    containers, so every leaf below ``{"ssn": {...}}`` or ``{"ssn": [...]}``
+    is masked with ``mask_pii_value``, not merely shape-scanned.
+    The input is never mutated."""
     if isinstance(data, dict):
         masked: dict[str, Any] = {}
         for key, value in data.items():
             key_str = str(key)
-            pii = is_pii_key(key_str) or (bank_keys and is_bank_key(key_str))
+            pii = _pii_subtree or is_pii_key(key_str) or (bank_keys and is_bank_key(key_str))
             if pii and not isinstance(value, dict | list):
                 masked[key_str] = mask_pii_value(value)
             else:
-                # A PII-class key holding a container is walked, not
-                # stringified: the identity value is inside it, and the rest
-                # of the subtree only loses its own shapes.
-                masked[key_str] = mask_json(value, bank_keys=bank_keys)
+                # A PII-class key holding a container is walked with the
+                # PII flag set: every leaf inside it gets mask_pii_value.
+                masked[key_str] = mask_json(value, bank_keys=bank_keys, _pii_subtree=pii)
         return masked
     if isinstance(data, list):
-        return [mask_json(item, bank_keys=bank_keys) for item in data]
+        return [mask_json(item, bank_keys=bank_keys, _pii_subtree=_pii_subtree) for item in data]
     if isinstance(data, str):
-        return mask_text(data)
+        return mask_pii_value(data) if _pii_subtree else mask_text(data)
+    if isinstance(data, bool):
+        return data
+    if isinstance(data, (int, float)) and _nine_digit_number(data):
+        return mask_pii_value(int(data))
     return data
 
 
 def sanitize_field_text(field_key: str, value_text: str | None) -> str | None:
     """The ``ExtractedFieldRead.value_text`` sanitizer: PII-class field keys
-    get full value masking; any other text gets shape masking."""
+    get full value masking; any other text gets shape masking (B-1: including
+    space/dot/dash-separated and glued 9-digit runs)."""
     if value_text is None:
         return None
     if is_pii_key(field_key):
@@ -101,26 +127,31 @@ def pii_field_names(
     field_texts: list[tuple[str, str | None]] | None = None,
 ) -> list[str]:
     """The field-NAME list for a reveal audit row (names only, NEVER values):
-    dotted paths in ``extraction_raw`` whose key is PII-class or whose string
-    value contained a masked shape, plus ``ExtractedField`` keys (with their
-    text) that are PII-class or carry a masked shape. Sorted, deduplicated."""
+    dotted paths in ``extraction_raw`` whose key is PII-class (or that sit
+    under a PII-class key, at any depth - B-1: ``{"ssn": [900001234]}`` names
+    ``ssn``, it must not audit as an empty reveal) or whose value carried a
+    masked shape, plus ``ExtractedField`` keys (with their text) that are
+    PII-class or carry a masked shape. Sorted, deduplicated."""
     names: set[str] = set()
 
-    def walk(node: Any, path: str) -> None:
+    def walk(node: Any, path: str, under_pii: bool = False) -> None:
         if isinstance(node, dict):
             for key, value in node.items():
                 child = f"{path}.{key}" if path else str(key)
+                pii = under_pii or is_pii_key(str(key))
                 if isinstance(value, dict | list):
-                    # a PII-class key holding a container: descend to the leaf
-                    walk(value, child)
-                elif is_pii_key(str(key)):
+                    if is_pii_key(str(key)):
+                        # the PII key itself names the reveal, then descend
+                        names.add(child)
+                    walk(value, child, pii)
+                elif pii:
                     names.add(child)
                 elif isinstance(value, str) and mask_text(value) != value and child:
                     names.add(child)
         elif isinstance(node, list):
             for index, item in enumerate(node):
-                walk(item, f"{path}[{index}]")
-        elif isinstance(node, str) and mask_text(node) != node and path:
+                walk(item, f"{path}[{index}]", under_pii)
+        elif (under_pii or (isinstance(node, str) and mask_text(node) != node)) and path:
             names.add(path)
 
     walk(extraction_raw, "")

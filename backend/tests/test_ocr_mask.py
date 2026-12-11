@@ -426,3 +426,41 @@ def test_tax_documents_manifest_masks_tin_and_bank_values(monkeypatch: Any) -> N
     # nothing stored changed: the manifest on the row keeps the synced values
     assert cty.source_documents[0]["fields"]["recipient_tin"] == FAKE_SSN
     assert cty.source_documents[0]["fields"]["routing_number"] == FAKE_ROUTING
+
+
+# ---------------------------------------------------------------------------
+# B-1 (review 4621): every shape the reviewer listed comes back masked.
+# ---------------------------------------------------------------------------
+
+
+def test_b1_masker_catches_every_review_shape() -> None:
+    from app.services.pii_mask import mask_json, mask_text, pii_field_names, sanitize_field_text
+
+    # separator variants and runs glued to letters / underscores
+    assert mask_text("SSN 900 00 1234 on line") == "SSN ***-**-1234 on line"
+    assert mask_text("900.00.1234") == "***-**-1234"
+    assert mask_text("900\u201300\u20131234") == "***-**-1234"  # en dash
+    assert mask_text("900\u201400\u20141234") == "***-**-1234"  # em dash
+    assert mask_text("SSN900001234") == "SSN***-**-1234"
+    assert mask_text("id_900001234") == "id_***-**-1234"
+    # 9-digit int / float JSON values under a NON-PII key
+    assert mask_json({"recipient_id": 900001234}) == {"recipient_id": "***-**-1234"}
+    assert mask_json({"amount": 900001234.0}) == {"amount": "***-**-1234"}
+    # a PII-class key holding a CONTAINER: the PII verdict reaches every leaf
+    assert mask_json({"ssn": {"value": "900 00 1234"}}) == {"ssn": {"value": "***-**-1234"}}
+    assert mask_json({"ssn": [900001234]}) == {"ssn": ["***-**-1234"]}
+    assert mask_json({"ssn": {"note": "abcdef12345678"}}) == {"ssn": {"note": "***-**-5678"}}
+    # label/value OCR pairs (1040 box transcription)
+    pair = mask_json([{"label": "Your social security number", "value": "900 00 1234"}])
+    assert pair[0]["value"] == "***-**-1234"
+    # canonical (non-PII-key) field text carrying a space-separated SSN
+    assert sanitize_field_text("f1040.line1z_wages", "900 00 1234") == "***-**-1234"
+    # the reveal audit row names the PII key even when it holds a container
+    assert "ssn" in pii_field_names({"ssn": [900001234]})
+    assert "ssn" in pii_field_names({"ssn": {"value": "900 00 1234"}})
+    # nothing masked above still carries the first five digits of the fake SSN
+    for out in (
+        mask_text("SSN 900 00 1234 on line"),
+        mask_json({"recipient_id": 900001234, "tin": "900.00.1234"}),
+    ):
+        assert "90000" not in str(out)
