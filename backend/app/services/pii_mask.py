@@ -6,9 +6,15 @@ frontend never masks. Masking happens at SERVE time only - stored rows are
 never rewritten.
 
 Rules:
-  * a PII-class KEY is any key whose lowercase form contains ``ssn``, ``ein``,
-    ``taxpayer`` or ``social``, or a standalone ``tin`` token (a ``tin`` that
-    is part of a larger word, e.g. rou-TIN-g, is not a TIN-class key);
+  * a PII-class KEY is C-1 (review 4621) TOKEN-AWARE: camelCase is split
+    (``recipientTIN`` -> recipient + TIN) and the key is PII-class when a
+    token is ``ssn`` / ``tin`` / ``ein`` / ``fein`` / ``taxid``, the compacted
+    key contains ``taxpayer`` (``taxpayer_id``), or the compacted key spells
+    "social security" followed by an id word (``social_security_number`` -
+    but NOT ``social_security_benefits``, which is a money box); a bare
+    substring no longer matches, so ``reinvested_dividends`` (contains "ein")
+    and ``social_security_benefits`` (contains "social") serve their figures
+    verbatim;
   * a PII-class VALUE is any string, at any depth, containing a 9-digit
     SSN/EIN shape (``nnn-nn-nnnn``, ``nn-nnnnnnn`` or nine bare digits);
     B-1 (review 4621): the separators between the digit groups may be spaces,
@@ -29,8 +35,15 @@ from __future__ import annotations
 import re
 from typing import Any
 
-_PII_KEY_RE = re.compile(r"ssn|ein|taxpayer|social|(?:^|[^a-z0-9])tin(?:[^a-z0-9]|$)")
-_BANK_KEY_RE = re.compile(r"(?:^|[^a-z0-9])(account|routing|aba)(?:[^a-z0-9]|$)|acct")
+# C-1 (review 4621): the old bare-substring key regexes both missed real keys
+# and hit fake ones: ``recipientTIN`` lower-cases to ``recipienttin`` (the
+# ``tin`` token never appears with a boundary) while ``reinvested_dividends``
+# contains "ein" and ``social_security_benefits`` contains "social", so real
+# money boxes were masked. Keys are now split into tokens (camelCase split +
+# non-alphanumeric split) and matched as TOKENS.
+_PII_TOKENS = frozenset({"ssn", "tin", "ein", "fein", "taxid"})
+_SOCIAL_ID_RE = re.compile(r"socialsecurity(?:number|no|num|ssn|id)")
+_BANK_TOKENS = frozenset({"account", "routing", "aba", "acct"})
 # B-1 (review 4621): a 9-digit run is found with digit lookarounds (NOT ``\b``,
 # which does not fire between word characters, so ``SSN900001234`` and
 # ``id_900001234`` slipped through) and any of these separators between the
@@ -41,14 +54,31 @@ _SSN_SHAPE_RE = re.compile(rf"(?<!\d)(\d{{3}}){_SEP}?(\d{{2}}){_SEP}?(\d{{4}})(?
 _EIN_SHAPE_RE = re.compile(rf"(?<!\d)(\d{{2}}){_SEP}?(\d{{7}})(?!\d)")
 
 
+def _key_tokens(key: str) -> list[str]:
+    """Split a field name into lower-case tokens: camelCase boundaries first
+    (``recipientTIN`` -> recipient + TIN; runs like ``TIN`` stay one token),
+    then any non-alphanumeric run."""
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", key)
+    return [token for token in re.split(r"[^a-z0-9]+", spaced.lower()) if token]
+
+
 def is_pii_key(key: str) -> bool:
-    """True for an SSN/TIN/EIN/taxpayer-id-class field name."""
-    return bool(_PII_KEY_RE.search(key.lower()))
+    """True for an SSN/TIN/EIN/taxpayer-id-class field name (token-aware; see
+    the C-1 note above the token tables)."""
+    tokens = _key_tokens(key)
+    if _PII_TOKENS.intersection(tokens):
+        return True
+    compact = "".join(tokens)
+    return "taxpayer" in compact or "taxid" in compact or bool(_SOCIAL_ID_RE.search(compact))
 
 
 def is_bank_key(key: str) -> bool:
-    """True for a bank account / routing-number-class field name."""
-    return bool(_BANK_KEY_RE.search(key.lower()))
+    """True for a bank account / routing-number-class field name (token-aware,
+    same C-1 reasoning: ``discounter`` is not an account box)."""
+    tokens = _key_tokens(key)
+    return bool(_BANK_TOKENS.intersection(tokens)) or any(
+        token.startswith("acct") or "routing" in token for token in tokens
+    )
 
 
 def mask_text(text: str) -> str:

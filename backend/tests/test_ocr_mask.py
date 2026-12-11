@@ -392,6 +392,13 @@ def make_manifest_year() -> ClientTaxYear:
                 "routing_number": FAKE_ROUTING,
                 "taxable_amount": "5000",
                 "gross_distributions": "UNKNOWN",
+                # C-1 (review 4621): AO transcribes the form's labeled boxes
+                # verbatim, so key style is not under TPO's control - camel
+                # keys must mask, money boxes must NOT.
+                "recipientTIN": "abc90000",
+                "payerTin": 901234567,
+                "reinvested_dividends": "1500",
+                "social_security_benefits": "24000.00",
             },
         }
     ]
@@ -431,6 +438,12 @@ def test_tax_documents_manifest_masks_tin_and_bank_values(monkeypatch: Any) -> N
     # non-PII values and structure survive
     assert fields["taxable_amount"] == "5000"
     assert fields["gross_distributions"] == "UNKNOWN"
+    # C-1: camelCase TIN/EIN keys mask; "ein"/"social" SUBSTRING false
+    # positives must show the real money figures, not last-4 masks.
+    assert fields["recipientTIN"] == "***-**-0000"
+    assert fields["payerTin"] == "***-**-4567"
+    assert fields["reinvested_dividends"] == "1500"
+    assert fields["social_security_benefits"] == "24000.00"
     assert resp.json()["documents"][0]["doc_type"] == "1099-R"
     assert FAKE_SSN not in resp.text
     assert FAKE_ROUTING not in resp.text
@@ -548,3 +561,25 @@ def test_upload_response_is_masked(monkeypatch: Any) -> None:
     assert FAKE_SSN not in resp.text
     assert FAKE_EIN not in resp.text
     assert not NINE_DIGIT_RUN.search(resp.text), "unmasked 9-digit value in upload JSON"
+
+
+def test_c1_key_matching_is_token_aware_and_camel_case_safe() -> None:
+    from app.services.pii_mask import is_bank_key, is_pii_key
+
+    for key in (
+        "ssn", "SSN", "tin", "TIN", "recipient_tin", "recipientTIN",
+        "RecipientTIN", "payerTin", "ein", "fein", "payer_ein", "taxpayer_id",
+        "social_security_number", "socialSecurityNumber", "taxId", "tax_id",
+    ):
+        assert is_pii_key(key), key
+    for key in (
+        "reinvested_dividends",  # contains "ein" but no ein TOKEN
+        "social_security_benefits",  # SSA-1099 money box, not an SSN box
+        "social_security_taxable",
+        "routing_number", "tiny_box", "printing", "continent", "painting",
+        "acquirer", "tax_year", "taxable_amount",
+    ):
+        assert not is_pii_key(key), key
+    for key in ("account_number", "routing_number", "aba_routing", "acct_no", "bankAccount"):
+        assert is_bank_key(key), key
+    assert not is_bank_key("discount")
