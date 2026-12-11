@@ -504,3 +504,46 @@ def test_patch_field_does_not_echo_raw_pii_text(monkeypatch: Any) -> None:
     assert body["corrected_value_cents"] == 42  # the correction itself survives
     assert body["value_text"] == "***-**-1234", "PATCH echoed the raw PII text"
     assert FAKE_SSN not in resp.text
+
+
+# ---------------------------------------------------------------------------
+# B-2/B-3 (review 4621): PATCH /extracted-fields and the upload route must not
+# echo raw OCR text - masked by default everywhere, full values only via the
+# detail route's audited reveal=full.
+# ---------------------------------------------------------------------------
+
+
+def test_upload_response_is_masked(monkeypatch: Any) -> None:
+    from tests.helpers import upload_harness as uh
+
+    ocr = {
+        "fields": [
+            {"field_key": "ssn", "value_text": FAKE_SSN, "confidence": 0.9},
+            {
+                "field_key": "f1040.line1z_wages",
+                "value_cents": 5000000,
+                "value_text": "5000000",
+                "confidence": 0.99,
+            },
+        ],
+        "overall_confidence": 0.9,
+        "ssn": FAKE_SSN,
+        "payer_ein": FAKE_EIN,
+    }
+    client_ = uh.build_client(monkeypatch, ocr)
+    resp = client_.post(
+        uh.upload_path(),
+        files={"file": ("ret.pdf", b"%PDF-1.4 fictional body", "application/pdf")},
+        headers=uh.AUTH,
+    )
+    assert resp.status_code == 201, resp.text
+    body = resp.json()
+    # the uploader passes the role rule, but WITHOUT reveal=full even their
+    # upload response carries masked values only (no unaudited reveal)
+    assert body["extraction_raw"]["ssn"] == "***-**-1234"
+    assert body["extraction_raw"]["payer_ein"] == "**-***4567"
+    ssn_field = next(f for f in body["fields"] if f["field_key"] == "ssn")
+    assert ssn_field["value_text"] == "***-**-1234"
+    assert FAKE_SSN not in resp.text
+    assert FAKE_EIN not in resp.text
+    assert not NINE_DIGIT_RUN.search(resp.text), "unmasked 9-digit value in upload JSON"

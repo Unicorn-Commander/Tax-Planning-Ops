@@ -64,7 +64,12 @@ async def post_form1040_document(
     ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
     db: AsyncSession = Depends(get_tenant_db),
     settings: Settings = Depends(get_settings),
-) -> ExtractedReturn:
+) -> dict[str, Any]:
+    """Upload the source 1040 and run extraction. B-3 (review 4621): the
+    response is the MASKED detail payload (``masked_extracted_return_dict``),
+    never the raw ORM row - the uploader passes the role rule for a reveal,
+    but "full values only with reveal=full + one audit row" holds for this
+    route too: no flag, no full values, no unaudited reveal."""
     if file.content_type not in {"application/pdf", "application/octet-stream", None}:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
@@ -77,7 +82,7 @@ async def post_form1040_document(
     # memory before this handler runs, so the handler must NOT compare the
     # whole multipart length (file + framing) against the file cap.
     try:
-        return await upload_return_document(
+        extracted = await upload_return_document(
             db,
             workspace_id=ctx.workspace_id,
             actor_uc_uid=ctx.uc_uid,
@@ -103,6 +108,7 @@ async def post_form1040_document(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
         ) from exc
+    return masked_extracted_return_dict(extracted)
 
 
 @router.get("/extracted-returns", response_model=list[ExtractedReturnListItem])
