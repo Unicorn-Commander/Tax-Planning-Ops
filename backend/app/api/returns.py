@@ -20,6 +20,7 @@ from app.schemas.extraction import (
     ConfirmReturnResponse,
     CorrectFieldRequest,
     ExtractedFieldRead,
+    ExtractedReturnListItem,
     ExtractedReturnRead,
 )
 from app.services.extraction import (
@@ -30,6 +31,7 @@ from app.services.extraction import (
     get_extracted_return,
     upload_return_document,
 )
+from app.services.pii_mask import sanitize_field_text
 
 router = APIRouter(tags=["returns"])
 
@@ -99,14 +101,20 @@ async def post_form1040_document(
         ) from exc
 
 
-@router.get("/extracted-returns", response_model=list[ExtractedReturnRead])
+@router.get("/extracted-returns", response_model=list[ExtractedReturnListItem])
 async def list_extracted_returns(
     client_id: UUID,
     _ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
     db: AsyncSession = Depends(get_tenant_db),
-) -> list[ExtractedReturn]:
+) -> list[ExtractedReturnListItem]:
     """Extracted returns for a client (one per tax year). RLS scopes to the
-    workspace; we additionally filter to the requested client."""
+    workspace; we additionally filter to the requested client.
+
+    TPO-OCR-MASK-1 (CLOP-1210A-144 A): a LIST response carries NO OCR text -
+    the item model has no ``extraction_raw`` at all, so no advisor (or anyone
+    with the advisor scope) can sweep every client's raw 1040 transcription,
+    SSN/TIN boxes included, from one list call. The raw payload is served only
+    by the detail route, role-gated and masked."""
     rows = await db.scalars(
         select(ExtractedReturn)
         .join(ClientTaxYear, ExtractedReturn.client_tax_year_id == ClientTaxYear.id)
@@ -114,7 +122,13 @@ async def list_extracted_returns(
         .options(selectinload(ExtractedReturn.fields))
         .order_by(ExtractedReturn.created_at.desc())
     )
-    return list(rows.all())
+    items: list[ExtractedReturnListItem] = []
+    for row in rows.all():
+        item = ExtractedReturnListItem.model_validate(row)
+        for field in item.fields:
+            field.value_text = sanitize_field_text(field.field_key, field.value_text)
+        items.append(item)
+    return items
 
 
 @router.get("/extracted-returns/{extracted_return_id}", response_model=ExtractedReturnRead)

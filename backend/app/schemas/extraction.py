@@ -57,6 +57,22 @@ class ExtractedReturnRead(BaseModel):
     fields: list[ExtractedFieldRead]
 
 
+class ExtractedReturnListItem(BaseModel):
+    """TPO-OCR-MASK-1 (CLOP-1210A-144 A): the LIST-route item. Carries every
+    field the review screens read from ``GET /extracted-returns`` EXCEPT
+    ``extraction_raw`` — the raw OCR (SSN/TIN boxes included) never leaves the
+    detail route, where it is role-gated and masked."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    client_tax_year_id: UUID
+    form_type: str
+    extraction_status: str
+    overall_confidence: float | None
+    fields: list[ExtractedFieldRead]
+
+
 class CorrectFieldRequest(BaseModel):
     corrected_value_cents: int | None
     value_text: str | None = None
