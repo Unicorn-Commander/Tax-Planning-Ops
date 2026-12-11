@@ -60,7 +60,10 @@ interface FieldRow {
 interface ExtractedReturn {
   id: string;
   extraction_status: string;
-  extraction_raw?: Record<string, unknown> | null;
+  // TPO-OCR-MASK-1 (A-1): the list route serves no extraction_raw anymore; the
+  // banner's two non-PII diagnostics are their own fields.
+  extraction_reason?: string | null;
+  extraction_page_errors?: number[] | null;
   fields: FieldRow[];
   // [additive] bbox positions in the OCR payload — not yet in the API response
   // TODO(integration: GET /extracted-returns/:id — add bbox array to payload)
@@ -73,10 +76,12 @@ function ExtractionIssueBanner({ extracted }: { extracted: ExtractedReturn }) {
   if (extracted.extraction_status !== "failed" && extracted.extraction_status !== "partial") {
     return null;
   }
-  const raw = (typeof extracted.extraction_raw === "object" && extracted.extraction_raw) || {};
-  const reason = typeof raw.reason === "string" ? raw.reason : "extraction did not complete";
-  const pageErrors = Array.isArray(raw.page_errors)
-    ? (raw.page_errors as number[])
+  const reason =
+    typeof extracted.extraction_reason === "string" && extracted.extraction_reason
+      ? extracted.extraction_reason
+      : "extraction did not complete";
+  const pageErrors = Array.isArray(extracted.extraction_page_errors)
+    ? extracted.extraction_page_errors
     : [];
   const partial = extracted.extraction_status === "partial";
   return (

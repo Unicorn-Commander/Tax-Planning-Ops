@@ -118,7 +118,14 @@ async def list_extracted_returns(
     the item model has no ``extraction_raw`` at all, so no advisor (or anyone
     with the advisor scope) can sweep every client's raw 1040 transcription,
     SSN/TIN boxes included, from one list call. The raw payload is served only
-    by the detail route, role-gated and masked."""
+    by the detail route, role-gated and masked.
+
+    A-1 (review 4621): the extraction-failure banner on the review screen
+    reads the OCR ``reason`` and failed ``page_errors`` from the LIST item;
+    those two NON-PII diagnostics are exposed as ``extraction_reason`` /
+    ``extraction_page_errors`` instead of the raw payload (the OCR reason
+    never carries document content, see integrations/ocr_qwenvl.py; it is
+    shape-masked anyway)."""
     rows = await db.scalars(
         select(ExtractedReturn)
         .join(ClientTaxYear, ExtractedReturn.client_tax_year_id == ClientTaxYear.id)
@@ -131,6 +138,14 @@ async def list_extracted_returns(
         item = ExtractedReturnListItem.model_validate(row)
         for field in item.fields:
             field.value_text = sanitize_field_text(field.field_key, field.value_text)
+        raw = row.extraction_raw or {}
+        reason = raw.get("reason")
+        item.extraction_reason = (
+            sanitize_field_text("", reason) if isinstance(reason, str) else None
+        )
+        item.extraction_page_errors = [
+            page for page in (raw.get("page_errors") or []) if isinstance(page, int)
+        ]
         items.append(item)
     return items
 

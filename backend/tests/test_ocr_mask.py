@@ -230,6 +230,26 @@ def test_list_route_serves_no_extraction_raw_for_any_role(monkeypatch: Any) -> N
     assert resp.status_code == 403
 
 
+def test_list_route_exposes_reason_and_page_errors_without_raw(monkeypatch: Any) -> None:
+    """A-1 (review 4621): the review screen's ExtractionIssueBanner reads the
+    OCR reason and failed page numbers from the LIST item. Those two NON-PII
+    diagnostics are their own fields now; the raw payload stays off the list."""
+    extracted = make_extracted()
+    extracted.extraction_status = "partial"
+    extracted.extraction_raw = {
+        **extracted.extraction_raw,
+        "reason": "page 2 unreadable",
+        "page_errors": [2, 5],
+    }
+    client_, _audits = build_app(monkeypatch, extracted=extracted)
+    resp = client_.get(f"/api/v1/extracted-returns?client_id={CLIENT_ID}", headers=auth("uploader"))
+    assert resp.status_code == 200, resp.text
+    item = resp.json()[0]
+    assert "extraction_raw" not in item, "list item still carries the raw OCR"
+    assert item["extraction_reason"] == "page 2 unreadable"
+    assert item["extraction_page_errors"] == [2, 5]
+
+
 # ---------------------------------------------------------------------------
 # (2) DETAIL route as a SECOND advisor (not uploader, not admin): no raw text,
 #     no unmasked 9-digit value anywhere in the JSON.
