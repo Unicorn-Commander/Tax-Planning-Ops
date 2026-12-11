@@ -172,8 +172,9 @@ async def get_return(
     actor of its ``return_document_uploaded`` audit row; the model keeps no
     other per-return assignment) - and only with ``reveal=full``, which
     appends one audit event naming the revealed fields and NEVER their values.
-    A caller who does not work the return asking for ``reveal=full`` just gets
-    the masked payload."""
+    B-4 (review 4621): a caller who does not work the return asking for
+    ``reveal=full`` is REFUSED with 403 - a silent downgrade to masked would
+    hide the authorisation failure from the client."""
     try:
         extracted = await get_extracted_return(db, extracted_return_id)
     except LookupError as exc:
@@ -182,6 +183,11 @@ async def get_return(
     if not works_return:
         uploader = await return_uploader_uc_uid(db, extracted.id)
         works_return = uploader is not None and uploader == ctx.uc_uid
+    if reveal == "full" and not works_return:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="only the uploader of this return or a taxplan:admin may reveal full values",
+        )
     if works_return and reveal == "full":
         await append_audit_event(
             db,

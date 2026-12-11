@@ -286,12 +286,13 @@ def test_detail_route_second_advisor_sees_only_masked_values(monkeypatch: Any) -
     assert not NINE_DIGIT_RUN.search(resp.text), "unmasked 9-digit value in detail JSON"
     ssn_field = next(f for f in body["fields"] if f["field_key"] == "ssn")
     assert ssn_field["value_text"] == "***-**-1234"
-    # a non-working caller asking for reveal=full still gets only the mask,
-    # and no audit row is written for a read that revealed nothing
+    # B-4 (review 4621): a caller who does NOT work the return asking for
+    # reveal=full is refused (403), not silently downgraded to the mask -
+    # and the refused request reveals nothing, so no audit row is written.
     resp_full = client_.get(
         f"/api/v1/extracted-returns/{RET_ID}?reveal=full", headers=auth("other-advisor")
     )
-    assert resp_full.status_code == 200, resp_full.text
+    assert resp_full.status_code == 403, resp_full.text
     assert FAKE_SSN not in resp_full.text
     assert not NINE_DIGIT_RUN.search(resp_full.text)
     assert audits == []
