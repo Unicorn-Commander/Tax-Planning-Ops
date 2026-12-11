@@ -337,3 +337,72 @@ def test_detail_route_admin_reveal_full_even_without_upload_event(monkeypatch: A
     resp_masked = client_.get(f"/api/v1/extracted-returns/{RET_ID}", headers=auth("admin"))
     assert resp_masked.json()["extraction_raw"]["ssn"] == "***-**-1234"
     assert len(audits) == 1
+
+
+# ---------------------------------------------------------------------------
+# (5) tax-documents manifest: TIN/EIN/SSN-class AND bank account/routing-class
+#     keys masked to the last 4; the stored manifest keeps the raw values.
+# ---------------------------------------------------------------------------
+
+
+def make_manifest_year() -> ClientTaxYear:
+    docs = [
+        {
+            "id": "ao-doc-1",
+            "doc_type": "1099-R",
+            "tax_year": 2025,
+            "payer_name": "Fictional Benefits Inc",
+            "fields": {
+                "recipient_tin": FAKE_SSN,
+                "payer_ein": FAKE_EIN,
+                "account_number": FAKE_ACCOUNT,
+                "routing_number": FAKE_ROUTING,
+                "taxable_amount": "5000",
+                "gross_distributions": "UNKNOWN",
+            },
+        }
+    ]
+    return ClientTaxYear(
+        id=CTY_ID,
+        workspace_id=UUID(WS),
+        client_id=CLIENT_ID,
+        tax_year=2025,
+        role="base",
+        filing_status="single",
+        source_documents=docs,
+    )
+
+
+def make_client() -> Client:
+    return Client(
+        id=CLIENT_ID,
+        workspace_id=UUID(WS),
+        display_name="Fictional Client",
+        filing_status_default="single",
+        status="active",
+    )
+
+
+def test_tax_documents_manifest_masks_tin_and_bank_values(monkeypatch: Any) -> None:
+    cty = make_manifest_year()
+    client_, _audits = build_app(
+        monkeypatch, extracted=None, tax_year=cty, client=make_client()
+    )
+    resp = client_.get(f"/api/v1/clients/tax-years/{CTY_ID}/tax-documents", headers=auth("other-advisor"))
+    assert resp.status_code == 200, resp.text
+    fields = resp.json()["documents"][0]["fields"]
+    assert fields["recipient_tin"] == "***-**-1234"
+    assert fields["payer_ein"] == "**-***4567"
+    assert fields["routing_number"] == "***-**-0288"
+    assert fields["account_number"] == f"***-**-{FAKE_ACCOUNT[-4:]}"
+    # non-PII values and structure survive
+    assert fields["taxable_amount"] == "5000"
+    assert fields["gross_distributions"] == "UNKNOWN"
+    assert resp.json()["documents"][0]["doc_type"] == "1099-R"
+    assert FAKE_SSN not in resp.text
+    assert FAKE_ROUTING not in resp.text
+    assert FAKE_ACCOUNT not in resp.text
+    assert not NINE_DIGIT_RUN.search(resp.text), "unmasked 9-digit value in manifest JSON"
+    # nothing stored changed: the manifest on the row keeps the synced values
+    assert cty.source_documents[0]["fields"]["recipient_tin"] == FAKE_SSN
+    assert cty.source_documents[0]["fields"]["routing_number"] == FAKE_ROUTING

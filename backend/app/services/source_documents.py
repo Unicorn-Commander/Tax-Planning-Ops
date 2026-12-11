@@ -23,6 +23,7 @@ from app.integrations.accounting_ops import fetch_tax_documents, verify_caller_w
 from app.models.client import Client
 from app.models.tax_year import ClientTaxYear
 from app.services.audit import append_audit_event
+from app.services.pii_mask import mask_json
 
 
 async def _load_year_and_client(
@@ -112,7 +113,13 @@ async def sync_tax_documents_from_accounting_ops(
 
 
 async def get_tax_documents(db: AsyncSession, *, tax_year_id: UUID) -> dict[str, Any]:
-    """Return the stored per-year source-document manifest (no AO call)."""
+    """Return the stored per-year source-document manifest (no AO call).
+
+    TPO-OCR-MASK-1 (CLOP-1210A-144 C): the verbatim AO form fields carry TIN/EIN
+    boxes and, on bank-bearing forms, account/routing numbers. The manifest is
+    masked (TIN/EIN/SSN-class AND bank account/routing-class keys, last 4 only)
+    through the shared pii_mask helper BEFORE serving - the stored
+    ``source_documents`` JSONB is left exactly as synced (nothing is rewritten)."""
     cty, client = await _load_year_and_client(db, tax_year_id)
     synced = cty.source_documents_synced_at
     return {
@@ -122,7 +129,7 @@ async def get_tax_documents(db: AsyncSession, *, tax_year_id: UUID) -> dict[str,
         "accounting_ops_workspace_id": client.accounting_ops_workspace_id,
         "accounting_ops_entity_id": client.accounting_ops_entity_id,
         "synced_at": synced.isoformat() if synced else None,
-        "documents": cty.source_documents or [],
+        "documents": mask_json(cty.source_documents or [], bank_keys=True),
     }
 
 
