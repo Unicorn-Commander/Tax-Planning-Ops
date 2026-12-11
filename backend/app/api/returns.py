@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -23,15 +24,18 @@ from app.schemas.extraction import (
     ExtractedReturnListItem,
     ExtractedReturnRead,
 )
+from app.services.audit import append_audit_event
 from app.services.extraction import (
     UploadTooLargeError,
     confirm_return,
     correct_field,
     create_tax_year,
     get_extracted_return,
+    masked_extracted_return_dict,
+    return_uploader_uc_uid,
     upload_return_document,
 )
-from app.services.pii_mask import sanitize_field_text
+from app.services.pii_mask import pii_field_names, sanitize_field_text
 
 router = APIRouter(tags=["returns"])
 
@@ -134,13 +138,46 @@ async def list_extracted_returns(
 @router.get("/extracted-returns/{extracted_return_id}", response_model=ExtractedReturnRead)
 async def get_return(
     extracted_return_id: UUID,
-    _ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
+    # TPO-OCR-MASK-1: the raw OCR is masked (last 4 only) by default; a caller
+    # who works the return asks for the full values with the explicit flag,
+    # and that read writes exactly one audit row (field names, never values).
+    reveal: Literal["masked", "full"] = Query("masked"),
+    ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
     db: AsyncSession = Depends(get_tenant_db),
-) -> ExtractedReturn:
+) -> ExtractedReturn | dict[str, Any]:
+    """One extracted return. TPO-OCR-MASK-1 (CLOP-1210A-144 B): extraction_raw
+    is served MASKED to every caller; the full values go only to a role that
+    works the return - ``taxplan:admin``, or the advisor who uploaded it (the
+    actor of its ``return_document_uploaded`` audit row; the model keeps no
+    other per-return assignment) - and only with ``reveal=full``, which
+    appends one audit event naming the revealed fields and NEVER their values.
+    A caller who does not work the return asking for ``reveal=full`` just gets
+    the masked payload."""
     try:
-        return await get_extracted_return(db, extracted_return_id)
+        extracted = await get_extracted_return(db, extracted_return_id)
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    works_return = "taxplan:admin" in ctx.scopes
+    if not works_return:
+        uploader = await return_uploader_uc_uid(db, extracted.id)
+        works_return = uploader is not None and uploader == ctx.uc_uid
+    if works_return and reveal == "full":
+        await append_audit_event(
+            db,
+            workspace_id=ctx.workspace_id,
+            actor_uc_uid=ctx.uc_uid,
+            event_type="extracted_return_pii_revealed",
+            aggregate_type="extracted_return",
+            aggregate_id=extracted.id,
+            payload={
+                "revealed_fields": pii_field_names(
+                    extracted.extraction_raw or {},
+                    [(field.field_key, field.value_text) for field in extracted.fields],
+                )
+            },
+        )
+        return extracted
+    return masked_extracted_return_dict(extracted)
 
 
 @router.patch("/extracted-fields/{field_id}", response_model=ExtractedFieldRead)

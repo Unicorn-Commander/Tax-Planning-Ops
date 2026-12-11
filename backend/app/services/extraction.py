@@ -25,6 +25,7 @@ from app.models.tax_year import (
 )
 from app.schemas.extraction import ClientTaxYearCreate, CorrectFieldRequest
 from app.services.audit import append_audit_event
+from app.services.pii_mask import mask_json, sanitize_field_text
 from app.services.tax_config import resolve_bracket_set, to_engine_config
 
 logger = logging.getLogger("tax_planning_ops.extraction")
@@ -230,6 +231,57 @@ async def get_extracted_return(db: AsyncSession, extracted_return_id: UUID) -> E
     if extracted is None:
         raise LookupError("extracted return not found")
     return extracted
+
+
+async def return_uploader_uc_uid(db: AsyncSession, extracted_return_id: UUID) -> str | None:
+    """TPO-OCR-MASK-1: the uc_uid of the advisor who uploaded this return, read
+    from the ``return_document_uploaded`` audit row the upload wrote (the only
+    per-return assignment the data model keeps - there is no preparer/assignee
+    column on a return, tax year or engagement). RLS already scopes the journal
+    to the caller's workspace. None when the return has no upload event (e.g.
+    seeded data): then only an admin works it."""
+    return await db.scalar(
+        select(AuditJournal.actor_uc_uid)
+        .where(
+            AuditJournal.event_type == "return_document_uploaded",
+            AuditJournal.aggregate_type == "extracted_return",
+            AuditJournal.aggregate_id == extracted_return_id,
+        )
+        .order_by(AuditJournal.created_at.asc(), AuditJournal.id.asc())
+        .limit(1)
+    )
+
+
+def masked_extracted_return_dict(extracted: ExtractedReturn) -> dict[str, Any]:
+    """TPO-OCR-MASK-1: the detail-route payload with every SSN/TIN/EIN masked
+    to the last 4 (``pii_mask`` is the single masker): the whole ``extraction_raw``
+    JSON is masked at every depth, and ``ExtractedField.value_text`` is masked
+    for PII-class field keys (and for any text carrying a 9-digit SSN/EIN
+    shape). Returns a NEW dict - the ORM row is never mutated, so nothing an
+    admin reveals can be un-masked into a stored value, and nothing stored
+    changes. The returned dict is shaped exactly like ``ExtractedReturnRead``.
+    """
+    return {
+        "id": extracted.id,
+        "client_tax_year_id": extracted.client_tax_year_id,
+        "form_type": extracted.form_type,
+        "extraction_status": extracted.extraction_status,
+        "overall_confidence": extracted.overall_confidence,
+        "extraction_raw": mask_json(extracted.extraction_raw or {}),
+        "fields": [
+            {
+                "id": field.id,
+                "field_key": field.field_key,
+                "value_cents": field.value_cents,
+                "value_text": sanitize_field_text(field.field_key, field.value_text),
+                "confidence": field.confidence,
+                "status": field.status,
+                "bbox": field.bbox,
+                "corrected_value_cents": field.corrected_value_cents,
+            }
+            for field in extracted.fields
+        ],
+    }
 
 
 async def correct_field(

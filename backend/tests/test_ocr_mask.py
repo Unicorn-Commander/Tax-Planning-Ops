@@ -228,3 +228,112 @@ def test_list_route_serves_no_extraction_raw_for_any_role(monkeypatch: Any) -> N
     # the lowest caller (below advisor) never gets data at all on this route
     resp = client_.get(f"/api/v1/extracted-returns?client_id={CLIENT_ID}", headers=auth("viewer"))
     assert resp.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# (2) DETAIL route as a SECOND advisor (not uploader, not admin): no raw text,
+#     no unmasked 9-digit value anywhere in the JSON.
+# ---------------------------------------------------------------------------
+
+
+def test_detail_route_second_advisor_sees_only_masked_values(monkeypatch: Any) -> None:
+    client_, audits = build_app(monkeypatch, extracted=make_extracted())
+    resp = client_.get(f"/api/v1/extracted-returns/{RET_ID}", headers=auth("other-advisor"))
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    # extraction_raw is PRESENT but fully masked (the review UI still gets its
+    # reason/page_errors shape), and nothing in the payload carries a bare
+    # 9-digit SSN/EIN run.
+    assert "extraction_raw" in body
+    assert body["extraction_raw"]["ssn"] == "***-**-1234"
+    assert body["extraction_raw"]["taxpayer"]["tin"] == "***-**-1234"
+    assert body["extraction_raw"]["payer_ein"] == "**-***4567"
+    assert FAKE_SSN not in resp.text
+    assert FAKE_SSN_BARE not in resp.text
+    assert FAKE_EIN not in resp.text
+    assert not NINE_DIGIT_RUN.search(resp.text), "unmasked 9-digit value in detail JSON"
+    ssn_field = next(f for f in body["fields"] if f["field_key"] == "ssn")
+    assert ssn_field["value_text"] == "***-**-1234"
+    # a non-working caller asking for reveal=full still gets only the mask,
+    # and no audit row is written for a read that revealed nothing
+    resp_full = client_.get(
+        f"/api/v1/extracted-returns/{RET_ID}?reveal=full", headers=auth("other-advisor")
+    )
+    assert resp_full.status_code == 200, resp_full.text
+    assert FAKE_SSN not in resp_full.text
+    assert not NINE_DIGIT_RUN.search(resp_full.text)
+    assert audits == []
+
+
+# ---------------------------------------------------------------------------
+# (3) DETAIL route as the lowest caller: the route refuses below advisor.
+# ---------------------------------------------------------------------------
+
+
+def test_detail_route_refuses_below_advisor(monkeypatch: Any) -> None:
+    client_, _audits = build_app(monkeypatch, extracted=make_extracted())
+    resp = client_.get(f"/api/v1/extracted-returns/{RET_ID}", headers=auth("viewer"))
+    assert resp.status_code == 403
+    assert resp.json()["detail"] == "insufficient scope"
+    resp_full = client_.get(f"/api/v1/extracted-returns/{RET_ID}?reveal=full", headers=auth("viewer"))
+    assert resp_full.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# (4) DETAIL as the role that works the return (uploader / admin): masked by
+#     default; reveal=full gives the full values AND exactly one audit row
+#     with the field NAMES and no value.
+# ---------------------------------------------------------------------------
+
+
+def test_detail_route_uploader_masked_by_default(monkeypatch: Any) -> None:
+    client_, audits = build_app(monkeypatch, extracted=make_extracted())
+    resp = client_.get(f"/api/v1/extracted-returns/{RET_ID}", headers=auth("uploader"))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["extraction_raw"]["ssn"] == "***-**-1234"
+    assert FAKE_SSN not in resp.text
+    assert audits == []
+
+
+def test_detail_route_uploader_reveal_full_writes_one_audit(monkeypatch: Any) -> None:
+    client_, audits = build_app(monkeypatch, extracted=make_extracted())
+    resp = client_.get(
+        f"/api/v1/extracted-returns/{RET_ID}?reveal=full", headers=auth("uploader")
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["extraction_raw"]["ssn"] == FAKE_SSN
+    assert body["extraction_raw"]["payer_ein"] == FAKE_EIN
+    assert len(audits) == 1
+    call = audits[0]
+    assert call["event_type"] == "extracted_return_pii_revealed"
+    assert call["actor_uc_uid"] == "uc-uploader"
+    assert call["aggregate_type"] == "extracted_return"
+    assert call["aggregate_id"] == RET_ID
+    revealed = call["payload"]["revealed_fields"]
+    assert "ssn" in revealed
+    assert "taxpayer.tin" in revealed
+    assert "payer_ein" in revealed
+    assert "notes" in revealed  # the free-text run carrying the EIN
+    # the audit row names fields and NEVER a value
+    import json
+
+    assert FAKE_SSN not in json.dumps(call["payload"])
+    assert FAKE_SSN_BARE not in json.dumps(call["payload"])
+    assert FAKE_EIN not in json.dumps(call["payload"])
+
+
+def test_detail_route_admin_reveal_full_even_without_upload_event(monkeypatch: Any) -> None:
+    # admin is not the uploader (no upload event at all) and still works the return
+    client_, audits = build_app(
+        monkeypatch, extracted=make_extracted(), uploader_uc_uid=None
+    )
+    resp = client_.get(f"/api/v1/extracted-returns/{RET_ID}?reveal=full", headers=auth("admin"))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["extraction_raw"]["ssn"] == FAKE_SSN
+    assert len(audits) == 1
+    assert audits[0]["actor_uc_uid"] == "uc-admin"
+    # and the same admin read WITHOUT the flag stays masked, writes no audit
+    resp_masked = client_.get(f"/api/v1/extracted-returns/{RET_ID}", headers=auth("admin"))
+    assert resp_masked.json()["extraction_raw"]["ssn"] == "***-**-1234"
+    assert len(audits) == 1

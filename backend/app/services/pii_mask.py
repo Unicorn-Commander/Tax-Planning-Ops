@@ -69,10 +69,15 @@ def mask_json(data: Any, *, bank_keys: bool = False) -> Any:
     if isinstance(data, dict):
         masked: dict[str, Any] = {}
         for key, value in data.items():
-            if is_pii_key(str(key)) or (bank_keys and is_bank_key(str(key))):
-                masked[str(key)] = mask_pii_value(value)
+            key_str = str(key)
+            pii = is_pii_key(key_str) or (bank_keys and is_bank_key(key_str))
+            if pii and not isinstance(value, dict | list):
+                masked[key_str] = mask_pii_value(value)
             else:
-                masked[str(key)] = mask_json(value, bank_keys=bank_keys)
+                # A PII-class key holding a container is walked, not
+                # stringified: the identity value is inside it, and the rest
+                # of the subtree only loses its own shapes.
+                masked[key_str] = mask_json(value, bank_keys=bank_keys)
         return masked
     if isinstance(data, list):
         return [mask_json(item, bank_keys=bank_keys) for item in data]
@@ -105,10 +110,13 @@ def pii_field_names(
         if isinstance(node, dict):
             for key, value in node.items():
                 child = f"{path}.{key}" if path else str(key)
-                if is_pii_key(str(key)):
-                    names.add(child)
-                else:
+                if isinstance(value, dict | list):
+                    # a PII-class key holding a container: descend to the leaf
                     walk(value, child)
+                elif is_pii_key(str(key)):
+                    names.add(child)
+                elif isinstance(value, str) and mask_text(value) != value and child:
+                    names.add(child)
         elif isinstance(node, list):
             for index, item in enumerate(node):
                 walk(item, f"{path}[{index}]")
