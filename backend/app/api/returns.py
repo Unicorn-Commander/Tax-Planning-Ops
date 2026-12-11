@@ -12,7 +12,7 @@ from app.core.auth import require_scopes
 from app.core.config import Settings, get_settings
 from app.db.session import get_tenant_db
 from app.integrations.garage import StorageNotConfiguredError
-from app.models.tax_year import ClientTaxYear, ExtractedField, ExtractedReturn
+from app.models.tax_year import ClientTaxYear, ExtractedReturn
 from app.schemas.auth import AuthContext
 from app.schemas.extraction import (
     ClientTaxYearCreate,
@@ -201,11 +201,20 @@ async def patch_field(
     payload: CorrectFieldRequest,
     _ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
     db: AsyncSession = Depends(get_tenant_db),
-) -> ExtractedField:
+) -> ExtractedFieldRead:
+    """Correct one extracted line. B-2 (review 4621): the echoed row goes
+    through the shared sanitizer - with ``value_text`` omitted the stored text
+    was previously returned verbatim, so ANY advisor could read the raw
+    ``value_text`` of a PII-class field (e.g. an ``ssn`` row) by PATCHing the
+    correction it already had. The full text is served only by the detail
+    route's audited ``reveal=full`` path; the correction numbers are untouched."""
     try:
-        return await correct_field(db, field_id=field_id, payload=payload)
+        field = await correct_field(db, field_id=field_id, payload=payload)
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    field_read = ExtractedFieldRead.model_validate(field)
+    field_read.value_text = sanitize_field_text(field_read.field_key, field_read.value_text)
+    return field_read
 
 
 @router.post(

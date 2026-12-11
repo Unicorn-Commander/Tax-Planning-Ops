@@ -121,11 +121,16 @@ class FakeDb:
         uploader_uc_uid: str | None,
         tax_year: ClientTaxYear | None = None,
         client: Client | None = None,
+        field: ExtractedField | None = None,
     ) -> None:
         self._returns = returns
         self._uploader = uploader_uc_uid
         self._tax_year = tax_year
         self._client = client
+        self._field = field
+
+    async def flush(self) -> None:
+        return None
 
     async def scalars(self, _stmt: Any) -> Any:
         rows = self._returns
@@ -144,6 +149,8 @@ class FakeDb:
             return self._tax_year
         if model is Client:
             return self._client
+        if model is ExtractedField:
+            return self._field
         return None
 
 
@@ -154,6 +161,7 @@ def build_app(
     uploader_uc_uid: str | None = "uc-uploader",
     tax_year: ClientTaxYear | None = None,
     client: Client | None = None,
+    field: ExtractedField | None = None,
 ) -> tuple[TestClient, list[dict[str, Any]]]:
     """Production app; overridden: auth verifier (role-faking claims), tenant
     DB (FakeDb), detail-service load and the audit writer (recorded)."""
@@ -182,7 +190,11 @@ def build_app(
 
     returns = [extracted] if extracted is not None else []
     db = FakeDb(
-        returns=returns, uploader_uc_uid=uploader_uc_uid, tax_year=tax_year, client=client
+        returns=returns,
+        uploader_uc_uid=uploader_uc_uid,
+        tax_year=tax_year,
+        client=client,
+        field=field,
     )
 
     async def _tenant_db() -> Any:
@@ -464,3 +476,31 @@ def test_b1_masker_catches_every_review_shape() -> None:
         mask_json({"recipient_id": 900001234, "tin": "900.00.1234"}),
     ):
         assert "90000" not in str(out)
+
+
+# ---------------------------------------------------------------------------
+# B-2 (review 4621): PATCH /extracted-fields must not echo raw PII value_text.
+# ---------------------------------------------------------------------------
+
+
+def test_patch_field_does_not_echo_raw_pii_text(monkeypatch: Any) -> None:
+    ssn_field = ExtractedField(
+        id=FIELD_ID,
+        extracted_return_id=RET_ID,
+        field_key="ssn",
+        value_text=FAKE_SSN,
+        confidence=0.8,
+        status="auto",
+        bbox=None,
+    )
+    client_, _audits = build_app(monkeypatch, extracted=None, field=ssn_field)
+    resp = client_.patch(
+        f"/api/v1/extracted-fields/{FIELD_ID}",
+        json={"corrected_value_cents": 42},
+        headers=auth("other-advisor"),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["corrected_value_cents"] == 42  # the correction itself survives
+    assert body["value_text"] == "***-**-1234", "PATCH echoed the raw PII text"
+    assert FAKE_SSN not in resp.text
