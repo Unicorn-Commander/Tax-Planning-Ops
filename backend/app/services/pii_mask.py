@@ -105,18 +105,17 @@ def mask_pii_value(value: Any) -> str:
     return "*" * max(len(text), 1)
 
 
-def _nine_digit_number(data: int | float) -> bool:
-    """True when the integer part of a JSON number has exactly 9 digits (the
-    SSN/EIN digit count) - the B-1 shape for values a JSON writer emitted as
-    numbers, where no separator can help a scanner spot them."""
+def _identity_length_number(data: int | float) -> bool:
+    """True for an 8- or 9-digit JSON number. A leading-zero SSN loses its
+    first digit when serialized numerically, leaving eight digits."""
     digits = str(abs(int(data)))
-    return len(digits) == 9
+    return len(digits) in (8, 9)
 
 
 def mask_json(data: Any, *, bank_keys: bool = False, _pii_subtree: bool = False) -> Any:
     """Return a masked deep copy of a JSON-ish structure: PII-class keys (and
     bank-class keys when asked) get ``mask_pii_value``; every other string at
-    any depth gets ``mask_text``; 9-digit numbers get masked under ANY key.
+    any depth gets ``mask_text``; 8- or 9-digit numbers get masked under ANY key.
     B-1 (review 4621): the "under a PII key" verdict is carried DOWN into
     containers, so every leaf below ``{"ssn": {...}}`` or ``{"ssn": [...]}``
     is masked with ``mask_pii_value``, not merely shape-scanned.
@@ -139,7 +138,7 @@ def mask_json(data: Any, *, bank_keys: bool = False, _pii_subtree: bool = False)
         return mask_pii_value(data) if _pii_subtree else mask_text(data)
     if isinstance(data, bool):
         return data
-    if isinstance(data, (int, float)) and _nine_digit_number(data):
+    if isinstance(data, (int, float)) and _identity_length_number(data):
         return mask_pii_value(int(data))
     return data
 

@@ -619,3 +619,10 @@ def test_n2_glued_and_variant_identity_keys_are_masked() -> None:
     for money_key in ("reinvested_dividends", "social_security_benefits"):
         assert not is_pii_key(money_key)
         assert mask_json({money_key: "24000.00"}) == {money_key: "24000.00"}
+
+
+def test_n3_leading_zero_json_number_is_masked() -> None:
+    from app.services.pii_mask import mask_json
+
+    # 099-00-0000 is invalid by its 00 group; a JSON number loses the first 0.
+    assert mask_json({"recipient_id": 99000000}) == {"recipient_id": "***-**-0000"}
