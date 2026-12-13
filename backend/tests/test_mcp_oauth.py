@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import time
 from typing import Any
 
@@ -21,6 +22,7 @@ from app.core import auth as authmod
 from app.core.config import Settings, get_settings
 from app.integrations.keycloak import KeycloakVerifier, accepted_token_audiences
 from app.main import create_app
+from app.oauth_discovery import log_public_origin_config
 
 ISSUER = "https://auth.example.com/realms/uchub"
 PUBLIC = "https://api.taxplanningops.example"
@@ -246,6 +248,58 @@ def test_prm_uses_forwarded_headers_when_public_base_unset(
     assert response.json()["resource"] == (
         "https://api.taxplanningops.unicorncommander.ai/api/v1/mcp"
     )
+
+
+def test_configured_public_base_never_reflects_the_host_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # TPO-PRM-1: with PUBLIC_BASE_URL set, a hostile Host (link-local
+    # metadata IP) must not leak into the metadata resource or the 401
+    # challenge: the configured origin wins.
+    client = _app(monkeypatch)
+    hostile = {"Host": "169.254.169.254"}
+
+    body = client.get(
+        "/.well-known/oauth-protected-resource/api/v1/mcp",
+        headers=hostile,
+    ).json()
+    assert body["resource"] == f"{PUBLIC}/api/v1/mcp"
+    assert "169.254.169.254" not in json.dumps(body)
+
+    challenge = client.post("/api/v1/mcp", headers=hostile, json=INIT)
+    assert challenge.status_code == 401
+    www = challenge.headers["www-authenticate"]
+    assert f'resource_metadata="{PUBLIC}/.well-known/oauth-protected-resource/api/v1/mcp"' in www
+    assert "169.254.169.254" not in www
+
+
+def test_prod_without_public_base_url_warns_once_at_boot(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # TPO-PRM-1: prod with PUBLIC_BASE_URL unset must warn at startup that
+    # the origin is header-derived, and must still boot.
+    with caplog.at_level(logging.WARNING, logger="tax_planning_ops.oauth_discovery"):
+        client = _app(monkeypatch, ENV="prod", PUBLIC_BASE_URL="")
+    warnings = [
+        record
+        for record in caplog.records
+        if "PUBLIC_BASE_URL" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].levelno == logging.WARNING
+    # Boot still works and keeps deriving the origin from the request.
+    response = client.get("/.well-known/oauth-protected-resource")
+    assert response.status_code == 200
+    assert response.json()["resource"].endswith("/api/v1/mcp")
+
+
+def test_no_public_base_warning_outside_prod(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="tax_planning_ops.oauth_discovery"):
+        log_public_origin_config(Settings(ENV="dev", PUBLIC_BASE_URL="", _env_file=None))
+    assert not [r for r in caplog.records if "PUBLIC_BASE_URL" in r.getMessage()]
 
 
 def test_mcp_challenge_header_and_rest_stays_plain(monkeypatch: pytest.MonkeyPatch) -> None:

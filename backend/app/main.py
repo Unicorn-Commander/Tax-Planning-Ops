@@ -44,7 +44,7 @@ from app.db.session import close_db
 from app.integrations.control_plane import log_entitlement_config, log_tpo_controls
 from app.middleware.security_headers import SecurityHeadersMiddleware
 from app.middleware.upload_cap import UploadCapMiddleware
-from app.oauth_discovery import MCPPathCORSMiddleware
+from app.oauth_discovery import MCPPathCORSMiddleware, log_public_origin_config
 from app.oauth_discovery import router as oauth_discovery_router
 
 
@@ -100,6 +100,9 @@ def create_app() -> FastAPI:
     # TPO-CONFIG-F5: one INFO boot line (booleans only) so the ring's control
     # state is visible at startup without a secret or URL in the log.
     log_tpo_controls(settings)
+    # TPO-PRM-1: one WARNING when prod derives the MCP/PRM origin from
+    # forwarded/Host headers because PUBLIC_BASE_URL is unset. Warn only.
+    log_public_origin_config(settings)
     # Don't expose the full API surface (routes/models/examples) unauthenticated
     # in production for a PII-bearing tax product.
     docs_enabled = settings.ENV != "prod"
