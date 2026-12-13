@@ -8,6 +8,7 @@ hard-coded.
 """
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 
 from fastapi import APIRouter, Request
@@ -15,7 +16,9 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
+
+logger = logging.getLogger("tax_planning_ops.oauth_discovery")
 
 MCP_PATH = "/api/v1/mcp"
 MCP_REALM = "tax-planning-ops-mcp"
@@ -77,6 +80,26 @@ def public_base_url(request: Request | None = None) -> str:
     if not host:
         return ""
     return f"{scheme}://{host}"
+
+
+def log_public_origin_config(settings: Settings) -> None:
+    """TPO-PRM-1: one startup WARNING when prod derives the origin from headers.
+
+    With ``PUBLIC_BASE_URL`` unset, ``public_base_url`` falls back to the
+    request origin (``X-Forwarded-Host`` / ``Host``) after the character
+    filter in ``_safe_forwarded_host``. That is fine for dev/test but on a
+    prod ring it lets the advertised ``resource`` and the 401 challenge track
+    whatever Host a caller sends (e.g. a link-local metadata IP). Warn once
+    at boot and keep serving; never fail startup.
+    """
+    if settings.ENV == "prod" and not settings.PUBLIC_BASE_URL.strip():
+        logger.warning(
+            "PUBLIC_BASE_URL is unset in prod: OAuth protected-resource "
+            "metadata and the MCP bearer challenge derive their origin from "
+            "forwarded/Host request headers (TPO-PRM-1). Set PUBLIC_BASE_URL "
+            "per ring so the advertised resource never reflects the Host "
+            "header."
+        )
 
 
 def canonical_mcp_url(request: Request | None = None) -> str:
@@ -289,6 +312,7 @@ __all__ = (
     "bearer_token_present",
     "canonical_mcp_url",
     "is_mcp_path",
+    "log_public_origin_config",
     "mcp_www_authenticate",
     "metadata_document",
     "protected_resource_metadata_url",
