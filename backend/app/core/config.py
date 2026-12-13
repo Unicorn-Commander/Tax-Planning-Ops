@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from functools import lru_cache
 from typing import Annotated, Literal
+from urllib.parse import urlparse
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -210,6 +211,24 @@ class Settings(BaseSettings):
                 "client's azp would be treated as a service principal and every "
                 "human self-serve login would be refused (TPO-MACH-1)"
             )
+        return self
+
+    @model_validator(mode="after")
+    def fail_closed_cors_origins(self) -> Settings:
+        # TPO-CONFIG-F6: an origin without a host (a bare scheme such as
+        # "https://") matches every request of that scheme: a deploy that
+        # leaves DOMAIN empty interpolates CORS_ORIGINS to ["https://"],
+        # which would open the CORS allow-list (and the door's gui
+        # detection) to any https site. Refuse to boot instead of serving
+        # a wildcard.
+        for origin in self.CORS_ORIGINS:
+            if not urlparse(origin.strip()).netloc:
+                raise ValueError(
+                    f"CORS_ORIGINS entry {origin!r} has no host: an empty "
+                    "DOMAIN interpolates the deploy origin to a bare "
+                    "scheme, which matches every request of that scheme. "
+                    "Set DOMAIN (TPO-CONFIG-F6)"
+                )
         return self
 
 

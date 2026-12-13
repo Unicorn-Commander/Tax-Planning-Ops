@@ -345,16 +345,24 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         # Stamp which door this request came through (GUI / Console / MCP / API)
         # so audit events carry it as provenance and door-usage stats can count it.
-        # Server-side callers (the MCP server) set X-UC-Door explicitly; a browser
-        # request is recognised as the GUI by its Origin matching our frontend —
-        # no custom cross-origin header (and so no CORS-preflight change) needed.
-        door = request.headers.get(DOOR_HEADER)
-        if not door:
-            raw = request.headers.get("origin") or request.headers.get("referer") or ""
+        # TPO-CONFIG-F6: the client's X-UC-Door header is audit text only; it
+        # must not relabel a request the server can classify on its own. A
+        # browser from our frontend origin is the GUI (no custom cross-origin
+        # header, and so no CORS-preflight change, needed), the MCP path is
+        # the MCP door, whatever the caller claims. Only a request with no
+        # browser signal at all (a server-side caller: the MCP doors'
+        # loopback) takes the header as its audit label.
+        raw = request.headers.get("origin") or request.headers.get("referer") or ""
+        door: str | None = None
+        if raw:
             origin = raw.rstrip("/")
             allowed = [o.rstrip("/") for o in self.settings.CORS_ORIGINS]
             if origin and any(origin.startswith(o) for o in allowed):
                 door = "gui"
+        elif is_mcp_path(request.url.path):
+            door = "mcp"
+        else:
+            door = request.headers.get(DOOR_HEADER)
         current_door.set(normalize_door(door))
         if request.method == "OPTIONS" or request.url.path.startswith(self.SKIP_PREFIXES):
             return await call_next(request)
