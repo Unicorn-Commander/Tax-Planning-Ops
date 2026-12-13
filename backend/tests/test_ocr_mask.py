@@ -608,6 +608,18 @@ def test_n4_upload_response_includes_failure_banner_diagnostics(monkeypatch: Any
     assert resp.json()["extraction_page_errors"] == [2, 5]
 
 
+def test_n6_page_errors_exclude_boolean_values(monkeypatch: Any) -> None:
+    from app.services.extraction import masked_extracted_return_dict
+
+    extracted = make_extracted()
+    extracted.extraction_raw = {**extracted.extraction_raw, "page_errors": [True, 2, False, 5]}
+    client_, _audits = build_app(monkeypatch, extracted=extracted)
+    resp = client_.get(f"/api/v1/extracted-returns?client_id={CLIENT_ID}", headers=auth("uploader"))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()[0]["extraction_page_errors"] == [2, 5]
+    assert masked_extracted_return_dict(extracted)["extraction_page_errors"] == [2, 5]
+
+
 def test_c1_key_matching_is_token_aware_and_camel_case_safe() -> None:
     from app.services.pii_mask import is_bank_key, is_pii_key
 

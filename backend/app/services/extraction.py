@@ -274,7 +274,7 @@ def masked_extracted_return_dict(extracted: ExtractedReturn) -> dict[str, Any]:
             sanitize_field_text("", reason) if isinstance(reason, str) else None
         ),
         "extraction_page_errors": [
-            page for page in (raw.get("page_errors") or []) if isinstance(page, int)
+            page for page in (raw.get("page_errors") or []) if type(page) is int
         ],
         "fields": [
             {

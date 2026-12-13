@@ -150,7 +150,7 @@ async def list_extracted_returns(
             sanitize_field_text("", reason) if isinstance(reason, str) else None
         )
         item.extraction_page_errors = [
-            page for page in (raw.get("page_errors") or []) if isinstance(page, int)
+            page for page in (raw.get("page_errors") or []) if type(page) is int
         ]
         items.append(item)
     return items
