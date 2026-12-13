@@ -584,6 +584,30 @@ def test_upload_response_is_masked(monkeypatch: Any) -> None:
     assert not NINE_DIGIT_RUN.search(resp.text), "unmasked 9-digit value in upload JSON"
 
 
+def test_n4_upload_response_includes_failure_banner_diagnostics(monkeypatch: Any) -> None:
+    from tests.helpers import upload_harness as uh
+
+    client_ = uh.build_client(
+        monkeypatch,
+        {
+            "fields": [],
+            "degraded": True,
+            "reason": "page 2 unreadable",
+            "page_errors": [2, 5],
+            "overall_confidence": 0.0,
+        },
+    )
+    resp = client_.post(
+        uh.upload_path(),
+        files={"file": ("ret.pdf", b"%PDF-1.4 fictional body", "application/pdf")},
+        headers=uh.AUTH,
+    )
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["extraction_status"] == "failed"
+    assert resp.json()["extraction_reason"] == "page 2 unreadable"
+    assert resp.json()["extraction_page_errors"] == [2, 5]
+
+
 def test_c1_key_matching_is_token_aware_and_camel_case_safe() -> None:
     from app.services.pii_mask import is_bank_key, is_pii_key
 

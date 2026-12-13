@@ -55,6 +55,8 @@ class ExtractedReturnRead(BaseModel):
     overall_confidence: float | None
     extraction_raw: dict[str, Any]
     fields: list[ExtractedFieldRead]
+    extraction_reason: str | None = None
+    extraction_page_errors: list[int] = Field(default_factory=list)
 
 
 class ExtractedReturnListItem(BaseModel):

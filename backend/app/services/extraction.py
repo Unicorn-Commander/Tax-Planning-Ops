@@ -261,13 +261,21 @@ def masked_extracted_return_dict(extracted: ExtractedReturn) -> dict[str, Any]:
     admin reveals can be un-masked into a stored value, and nothing stored
     changes. The returned dict is shaped exactly like ``ExtractedReturnRead``.
     """
+    raw = extracted.extraction_raw or {}
+    reason = raw.get("reason")
     return {
         "id": extracted.id,
         "client_tax_year_id": extracted.client_tax_year_id,
         "form_type": extracted.form_type,
         "extraction_status": extracted.extraction_status,
         "overall_confidence": extracted.overall_confidence,
-        "extraction_raw": mask_json(extracted.extraction_raw or {}),
+        "extraction_raw": mask_json(raw),
+        "extraction_reason": (
+            sanitize_field_text("", reason) if isinstance(reason, str) else None
+        ),
+        "extraction_page_errors": [
+            page for page in (raw.get("page_errors") or []) if isinstance(page, int)
+        ],
         "fields": [
             {
                 "id": field.id,
