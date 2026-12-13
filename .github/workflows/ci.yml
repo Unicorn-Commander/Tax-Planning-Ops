@@ -54,6 +54,13 @@ jobs:
             || { cat sso.log; exit 1; }
           cat sso.log
           ! grep -q SKIPPED sso.log
+          # TPO-ERASE-1: the person-erasure command (dry-run fence, apply,
+          # ledger, read-back) must really run against Postgres here: a skip
+          # is a failure.
+          pytest -m integration tests/test_person_erasure_integration.py -rs > erase.log \
+            || { cat erase.log; exit 1; }
+          cat erase.log
+          ! grep -q SKIPPED erase.log
           pytest -m integration
           # The entitlement door (fake Ops-Center) must really run against
           # Postgres here: a skip is a failure.

@@ -1,0 +1,635 @@
+"""TPO-ERASE-1 integration: the erase-person command against a real Postgres.
+
+Skips unless TPO_TEST_OWNER_DATABASE_URL points at a migrated DB whose DSN
+authenticates as the BYPASSRLS owner/migration role (CI sets it, and CI FAILS
+if this file skips). Every test seeds its own random-keyed people and
+workspaces, asserts exact outcomes, and fails if the fence it guards (READ
+ONLY dry-run, hold-check, workspace scope, --all-workspaces, last owner,
+BYPASSRLS, post-apply read-back, ledger content, audit immutability) were
+removed. Nothing here drops, truncates or alters anything.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from collections.abc import AsyncIterator
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
+
+from app.services import erasure
+from app.services.audit import append_audit_event, verify_audit_chain
+from app.services.erasure import (
+    ErasureFenceError,
+    ErasureRefusalError,
+    erased_token,
+    plan_person_erasure,
+    run_person_erasure,
+)
+
+pytestmark = pytest.mark.integration
+
+pytest.importorskip("asyncpg")
+
+OWNER_DSN = os.environ.get("TPO_TEST_OWNER_DATABASE_URL")
+
+SNAPSHOT_TABLES = (
+    "workspaces",
+    "workspace_membership",
+    "workspace_invitation",
+    "personal_access_token",
+    "strategist_run",
+    "memo",
+    "extracted_return",
+    "realized_outcome",
+    "client",
+    "business_entity",
+    "audit_journal",
+)
+
+# (table, person column, victim rows expected anonymized across ws1 + ws2)
+ATTRIBUTION = (
+    ("strategist_run", "actor_uc_uid", 1),
+    ("memo", "signed_by", 1),
+    ("extracted_return", "confirmed_by", 1),
+    ("realized_outcome", "reconciled_by", 1),
+    ("business_entity", "accounting_ops_linked_by", 1),
+    ("client", "accounting_ops_linked_by", 3),
+)
+
+
+def _url() -> str:
+    if not OWNER_DSN:
+        pytest.skip("TPO_TEST_OWNER_DATABASE_URL not set")
+    url = OWNER_DSN
+    if url.startswith("postgresql://"):
+        url = "postgresql+asyncpg://" + url.removeprefix("postgresql://")
+    elif url.startswith("postgres://"):
+        url = "postgresql+asyncpg://" + url.removeprefix("postgres://")
+    return url
+
+
+async def _engine() -> AsyncEngine:
+    engine = create_async_engine(_url(), poolclass=None)
+    try:
+        async with engine.connect():
+            pass
+    except Exception as exc:  # noqa: BLE001
+        await engine.dispose()
+        pytest.skip(f"owner test DB unreachable: {exc}")
+    return engine
+
+
+async def _snapshot(conn: Any) -> dict[str, str]:
+    """One md5 per table: any change to ANY row of ANY listed table shows."""
+    out: dict[str, str] = {}
+    for table in SNAPSHOT_TABLES:
+        value = await conn.scalar(
+            text(
+                "SELECT coalesce(md5(string_agg(t::text, '|' ORDER BY t::text)), "  # noqa: S608,E501
+                f"'empty') FROM {table} t"  # SNAPSHOT_TABLES only
+            )
+        )
+        out[table] = str(value)
+    return out
+
+
+async def _seed(engine: AsyncEngine, victim_id: str | None = None) -> dict[str, Any]:
+    """ws1: boss active owner + victim active member + colleague active
+    member. ws2: victim active member (the --all-workspaces case). ws3: the
+    boss's, the victim has nothing there. Victim AND colleague own rows in
+    every destructive-rule table, side by side, plus victim audit rows
+    written through the real chained mechanism."""
+    env: dict[str, Any] = {
+        "ws1": uuid4(),
+        "ws2": uuid4(),
+        "ws3": uuid4(),
+        "victim": victim_id or f"victim-{uuid4()}",
+        "colleague": f"colleague-{uuid4()}",
+        "boss": f"boss-{uuid4()}",
+    }
+    ty1, ty2 = uuid4(), uuid4()
+    async with engine.begin() as c:
+        for ws in (env["ws1"], env["ws2"], env["ws3"]):
+            await c.execute(
+                text("INSERT INTO workspaces (id, name) VALUES (:i, :n)"),
+                {"i": str(ws), "n": f"ws-{str(ws)[:8]}"},
+            )
+        for ws, who, role in (
+            (env["ws1"], env["boss"], "owner"),
+            (env["ws1"], env["victim"], "member"),
+            (env["ws1"], env["colleague"], "member"),
+            (env["ws2"], env["victim"], "member"),
+            (env["ws3"], env["boss"], "owner"),
+        ):
+            await c.execute(
+                text(
+                    "INSERT INTO workspace_membership (id, user_uc_uid, workspace_id, "
+                    "workspace_name, role) VALUES (gen_random_uuid(), :u, :w, 'seed', :r)"
+                ),
+                {"u": who, "w": str(ws), "r": role},
+            )
+        for ws in (env["ws1"], env["ws2"]):
+            await c.execute(
+                text(
+                    "INSERT INTO client (id, workspace_id, display_name, "
+                    "filing_status_default, status, accounting_ops_linked_by) "
+                    "VALUES (gen_random_uuid(), :w, 'Client', 'single', 'active', :by)"
+                ),
+                {"w": str(ws), "by": env["victim"]},
+            )
+        # one client per tax year (unique client_id + tax_year)
+        await c.execute(
+            text(
+                "INSERT INTO client (id, workspace_id, display_name, "
+                "filing_status_default, status, accounting_ops_linked_by) "
+                "VALUES (:i, :w, 'Client B', 'single', 'active', :by)"
+            ),
+            {"i": str(uuid4()), "w": str(env["ws1"]), "by": env["victim"]},
+        )
+        for ty, pick in ((ty1, 1), (ty2, 2)):
+            await c.execute(
+                text(
+                    "INSERT INTO client_tax_year (id, workspace_id, client_id, "
+                    "tax_year, role, filing_status) SELECT :i, :w, c.id, "
+                    "2026, 'primary', 'single' FROM client c WHERE c.workspace_id = :w "
+                    "ORDER BY c.id OFFSET :skip LIMIT 1"
+                ),
+                {"i": str(ty), "w": str(env["ws1"]), "skip": pick - 1},
+            )
+        # victim rows + colleague twins, side by side in ws1.
+        for who, ty in ((env["victim"], ty1), (env["colleague"], ty2)):
+            ws = env["ws1"]
+            await c.execute(
+                text(
+                    "INSERT INTO personal_access_token (owner_uc_uid, name, secret_hash, "
+                    "secret_prefix) VALUES (:u, 'tok', decode(md5(:s), 'hex'), 'tpo_pat_x')"
+                ),
+                {"u": who, "s": uuid4().hex},
+            )
+            await c.execute(
+                text(
+                    "INSERT INTO workspace_invitation (workspace_id, token_hash, "
+                    "expires_at, created_by_uc_uid, invitee_uc_uid) "
+                    "VALUES (:w, :h, now() + interval '7 days', :by, :inv)"
+                ),
+                {
+                    "w": str(ws),
+                    "h": hashlib.sha256(f"inv-{who}-{uuid4()}".encode()).hexdigest(),
+                    "by": who,
+                    "inv": who,
+                },
+            )
+            await c.execute(
+                text(
+                    "INSERT INTO strategist_run (id, workspace_id, client_tax_year_id, "
+                    "current_total_tax_cents, total_savings_identified_cents, "
+                    "marginal_rate, payload_hash, actor_uc_uid) VALUES "
+                    "(gen_random_uuid(), :w, :ty, 100, 5, 0.22, :ph, :u)"
+                ),
+                {
+                    "w": str(ws),
+                    "ty": str(ty),
+                    "ph": hashlib.sha256(f"run-{who}".encode()).hexdigest(),
+                    "u": who,
+                },
+            )
+            await c.execute(
+                text(
+                    "INSERT INTO memo (id, workspace_id, client_tax_year_id, version, "
+                    "status, signed_by) VALUES (gen_random_uuid(), :w, :ty, :ver, "
+                    "'signed', :u)"
+                ),
+                {
+                    "w": str(ws),
+                    "ty": str(ty),
+                    "u": who,
+                    "ver": 1 if who == env["victim"] else 2,
+                },
+            )
+            await c.execute(
+                text(
+                    "INSERT INTO extracted_return (id, workspace_id, client_tax_year_id, "
+                    "source_blob_key, form_type, extraction_status, confirmed_by) "
+                    "VALUES (gen_random_uuid(), :w, :ty, :blob, '1040', 'confirmed', :u)"
+                ),
+                {
+                    "w": str(ws),
+                    "ty": str(ty),
+                    "blob": f"blob/{uuid4().hex}",
+                    "u": who,
+                },
+            )
+            await c.execute(
+                text(
+                    "INSERT INTO realized_outcome (id, workspace_id, client_tax_year_id, "
+                    "realized_tax_year, planned_savings_cents, reconciled_by) VALUES "
+                    "(gen_random_uuid(), :w, :ty, 2025, 50, :u)"
+                ),
+                {"w": str(ws), "ty": str(ty), "u": who},
+            )
+            await c.execute(
+                text(
+                    "INSERT INTO business_entity (id, workspace_id, client_tax_year_id, "
+                    "kind, name, accounting_ops_linked_by) VALUES (gen_random_uuid(), "
+                    ":w, :ty, 's-corp', 'Co', :u)"
+                ),
+                {"w": str(ws), "ty": str(ty), "u": who},
+            )
+    async with AsyncSession(engine) as s:
+        for i in range(2):
+            await append_audit_event(
+                s,
+                workspace_id=env["ws1"],
+                actor_uc_uid=str(env["victim"]),
+                event_type=f"seed.event.{i}",
+                aggregate_type="workspace_membership",
+                aggregate_id=env["ws1"],
+                payload={"n": i},
+            )
+        await s.commit()
+    async with AsyncSession(engine) as s:
+        assert await verify_audit_chain(s, env["ws1"])
+    return env
+
+
+@pytest.fixture()
+async def engine() -> AsyncIterator[AsyncEngine]:
+    eng = await _engine()
+    yield eng
+    await eng.dispose()
+
+
+async def _apply(env: dict[str, Any], eng: AsyncEngine, **kw: Any) -> Any:
+    opts: dict[str, Any] = {
+        "person_id": env["victim"],
+        "workspace_id": env["ws1"],
+        "apply": True,
+        "hold_check": "legal-hold-7",
+        "all_workspaces": True,
+    }
+    opts.update(kw)
+    return await run_person_erasure(eng, **opts)
+
+
+async def test_dry_run_reports_plan_and_writes_nothing(engine: AsyncEngine) -> None:
+    env = await _seed(engine)
+    async with engine.connect() as c:
+        before = await _snapshot(c)
+    report = await plan_person_erasure(
+        engine, person_id=env["victim"], workspace_id=env["ws1"]
+    )
+    async with engine.connect() as c:
+        after = await _snapshot(c)
+    assert before == after, "dry run wrote something"
+    counts = {p.rule.name: p.matches for p in report.plans}
+    assert counts["membership"] == 2
+    assert counts["pat_owner"] == 1
+    assert counts["invitation_author"] == 1 and counts["invitation_invitee"] == 1
+    assert counts["strategist_actor"] == 1
+    assert counts["memo_signer"] == 1
+    assert counts["return_confirmer"] == 1
+    assert counts["outcome_reconciler"] == 1
+    assert counts["client_linker"] == 3
+    assert counts["entity_linker"] == 1
+    assert report.other_active_workspaces == [str(env["ws2"])]
+    assert report.no_op is False and report.ledger_written is False
+    assert any("--all-workspaces" in r for r in report.refusals)
+
+
+async def test_dry_run_fence_is_load_bearing(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # (a) the probe passes inside a READ ONLY txn and RAISES in a read-write
+    # one: gutting assert_read_only_fence fails this test...
+    async with engine.begin() as c:
+        await c.execute(text("SET TRANSACTION READ ONLY"))
+        await erasure.assert_read_only_fence(c)
+    async with engine.begin() as c:
+        with pytest.raises(ErasureFenceError):
+            await erasure.assert_read_only_fence(c)
+    # (b) ...and the dry-run really calls it: deleting the call from
+    # plan_person_erasure fails this test.
+    env = await _seed(engine)
+    calls: list[int] = []
+    real = erasure.assert_read_only_fence
+
+    async def spy(conn: Any) -> None:
+        calls.append(1)
+        await real(conn)
+
+    monkeypatch.setattr(erasure, "assert_read_only_fence", spy)
+    await plan_person_erasure(engine, person_id=env["victim"], workspace_id=env["ws1"])
+    assert calls, "dry-run no longer verifies its READ ONLY fence"
+
+
+async def test_apply_changes_exactly_planned_rows_and_no_other_users_rows(
+    engine: AsyncEngine,
+) -> None:
+    env = await _seed(engine)
+    async with engine.connect() as c:
+        colleague_before: dict[str, list[str]] = {}
+        for table, col, _ in ATTRIBUTION:
+            rows = (
+                await c.execute(
+                    text(f"SELECT t::text FROM {table} t WHERE {col} = :u ORDER BY id"),  # noqa: S608,E501
+                    {"u": env["colleague"]},
+                )
+            ).all()
+            colleague_before[table] = [r[0] for r in rows]
+        victim_audit_before = [
+            r[0]
+            for r in (
+                await c.execute(
+                    text(
+                        "SELECT a::text FROM audit_journal a WHERE actor_uc_uid = :u "
+                        "ORDER BY created_at, id"
+                    ),
+                    {"u": env["victim"]},
+                )
+            ).all()
+        ]
+    report = await _apply(env, engine)
+    assert report.ledger_written and not report.no_op
+    anon = erased_token(env["victim"])
+    async with engine.connect() as c:
+        # every colleague row (identified by its subject text) is byte-identical
+        for probe, expect in colleague_before.items():
+            got = (
+                await c.execute(
+                    text(
+                        f"SELECT t::text FROM {probe} t "  # noqa: S608
+                        "WHERE t::text LIKE :pat ORDER BY id"
+                    ),
+                    {"pat": f"%{env['colleague']}%"},
+                )
+            ).all()
+            assert [r[0] for r in got] == expect, f"{probe}: other user's rows changed"
+        # memberships KEPT as revoked tombstones; the raw subject is gone
+        ms = (
+            await c.execute(
+                text(
+                    "SELECT user_uc_uid, deleted_at IS NOT NULL FROM workspace_membership "
+                    "WHERE workspace_id = ANY(:ws) AND user_uc_uid LIKE 'erased:%'"
+                ),
+                {"ws": [str(env["ws1"]), str(env["ws2"])]},
+            )
+        ).all()
+        assert len(ms) == 2 and all(deleted for _, deleted in ms)
+        assert all(u == anon for u, _ in ms)
+        # boss + colleague active memberships still intact (boss ws1+ws3,
+        # colleague ws1)
+        assert (
+            await c.scalar(
+                text(
+                    "SELECT count(*) FROM workspace_membership WHERE user_uc_uid = "
+                    "ANY(:k) AND deleted_at IS NULL"
+                ),
+                {"k": [env["colleague"], env["boss"]]},
+            )
+            == 3
+        )
+        # credentials and invitations deleted
+        assert (
+            await c.scalar(
+                text(
+                    "SELECT count(*) FROM personal_access_token WHERE owner_uc_uid = :u"
+                ),
+                {"u": env["victim"]},
+            )
+            == 0
+        )
+        assert (
+            await c.scalar(
+                text(
+                    "SELECT count(*) FROM personal_access_token WHERE owner_uc_uid = :u"
+                ),
+                {"u": env["colleague"]},
+            )
+            == 1
+        )
+        assert (
+            await c.scalar(
+                text(
+                    "SELECT count(*) FROM workspace_invitation WHERE "
+                    "created_by_uc_uid = :u OR invitee_uc_uid = :u"
+                ),
+                {"u": env["victim"]},
+            )
+            == 0
+        )
+        # client records KEPT, only the attribution anonymized
+        for table, col, expected in ATTRIBUTION:
+            n = await c.scalar(
+                text(f"SELECT count(*) FROM {table} WHERE {col} = :a"),  # noqa: S608
+                {"a": anon},
+            )
+            assert int(n) == expected, f"{table}.{col}"
+            raw = await c.scalar(
+                text(f"SELECT count(*) FROM {table} WHERE {col} = :u"),  # noqa: S608
+                {"u": env["victim"]},
+            )
+            assert int(raw) == 0
+        # victim's pre-existing audit rows byte-identical; chain intact
+        victim_audit_after = [
+            r[0]
+            for r in (
+                await c.execute(
+                    text(
+                        "SELECT a::text FROM audit_journal a WHERE actor_uc_uid = :u "
+                        "ORDER BY created_at, id"
+                    ),
+                    {"u": env["victim"]},
+                )
+            ).all()
+        ]
+        assert victim_audit_after == victim_audit_before
+    async with AsyncSession(engine) as s:
+        assert await verify_audit_chain(s, env["ws1"])
+
+
+async def test_apply_refuses_without_hold_check_and_writes_nothing(
+    engine: AsyncEngine,
+) -> None:
+    env = await _seed(engine)
+    async with engine.connect() as c:
+        before = await _snapshot(c)
+    with pytest.raises(ErasureRefusalError):
+        await _apply(env, engine, hold_check=None)
+    with pytest.raises(ErasureRefusalError):
+        await _apply(env, engine, hold_check="   ")
+    async with engine.connect() as c:
+        assert await _snapshot(c) == before, "refused apply wrote rows"
+        assert (
+            await c.scalar(
+                text(
+                    "SELECT count(*) FROM audit_journal WHERE aggregate_type = "
+                    "'person-erasure-v1' AND aggregate_id = :a"
+                ),
+                {"a": erasure.ledger_anchor(erasure.person_sha256(env["victim"]))},
+            )
+            == 0
+        )
+
+
+async def test_apply_refuses_workspace_the_person_never_had(
+    engine: AsyncEngine,
+) -> None:
+    env = await _seed(engine)
+    async with engine.connect() as c:
+        before = await _snapshot(c)
+    with pytest.raises(ErasureRefusalError) as exc:
+        await _apply(env, engine, workspace_id=env["ws3"])
+    assert "not one this person has or had a membership in" in str(exc.value)
+    async with engine.connect() as c:
+        assert await _snapshot(c) == before
+
+
+async def test_apply_refuses_other_active_workspace_without_flag(
+    engine: AsyncEngine,
+) -> None:
+    env = await _seed(engine)
+    async with engine.connect() as c:
+        before = await _snapshot(c)
+    with pytest.raises(ErasureRefusalError) as exc:
+        await _apply(env, engine, all_workspaces=False)
+    assert "--all-workspaces" in str(exc.value)
+    async with engine.connect() as c:
+        assert await _snapshot(c) == before
+
+
+async def test_apply_refuses_to_orphan_last_active_owner(
+    engine: AsyncEngine,
+) -> None:
+    env = await _seed(engine)
+    solo = uuid4()
+    async with engine.begin() as c:
+        await c.execute(
+            text("INSERT INTO workspaces (id, name) VALUES (:i, 'solo')"),
+            {"i": str(solo)},
+        )
+        await c.execute(
+            text(
+                "INSERT INTO workspace_membership (id, user_uc_uid, workspace_id, "
+                "workspace_name, role) VALUES (gen_random_uuid(), :u, :w, 'solo', 'owner')"
+            ),
+            {"u": env["victim"], "w": str(solo)},
+        )
+        before = await _snapshot(c)
+    with pytest.raises(ErasureRefusalError) as exc:
+        await _apply(env, engine)
+    assert "last active owner" in str(exc.value)
+    async with engine.connect() as c:
+        assert await _snapshot(c) == before
+
+
+async def test_repeat_apply_is_a_no_op_with_one_ledger_row(
+    engine: AsyncEngine,
+) -> None:
+    env = await _seed(engine)
+    first = await _apply(env, engine)
+    assert first.ledger_written
+    async with engine.connect() as c:
+        after_first = await _snapshot(c)
+    second = await _apply(env, engine)
+    assert second.no_op and not second.ledger_written and second.total_matches == 0
+    async with engine.connect() as c:
+        assert await _snapshot(c) == after_first, "repeat apply wrote something"
+        assert (
+            await c.scalar(
+                text(
+                    "SELECT count(*) FROM audit_journal WHERE aggregate_type = "
+                    "'person-erasure-v1' AND aggregate_id = :a"
+                ),
+                {"a": erasure.ledger_anchor(erasure.person_sha256(env["victim"]))},
+            )
+            == 1
+        )
+
+
+async def test_ledger_holds_sha_counts_hold_check_but_no_raw_id(
+    engine: AsyncEngine,
+) -> None:
+    victim = f"erin-{uuid4().hex[:8]}@example.com"  # email-shaped person id
+    env = await _seed(engine, victim_id=victim)
+    report = await _apply(env, engine, hold_check="none-found")
+    assert report.ledger_written
+    async with engine.connect() as c:
+        rows = (
+            await c.execute(
+                text(
+                    "SELECT a::text FROM audit_journal a WHERE aggregate_type = "
+                    "'person-erasure-v1' AND aggregate_id = :a"
+                ),
+                {"a": erasure.ledger_anchor(erasure.person_sha256(victim))},
+            )
+        ).all()
+        assert len(rows) == 1
+        ledger_text = rows[0][0]
+        assert victim not in ledger_text, "ledger holds the raw id/email"
+        payload = await c.scalar(
+            text(
+                "SELECT payload FROM audit_journal WHERE aggregate_type = "
+                "'person-erasure-v1' AND aggregate_id = :a"
+            ),
+            {"a": erasure.ledger_anchor(erasure.person_sha256(victim))},
+        )
+        assert payload["person_sha256"] == hashlib.sha256(victim.encode()).hexdigest()
+        assert payload["hold_check"] == "none-found"
+        assert payload["counts"]["workspace_membership"] == 2
+        assert payload["counts"]["personal_access_token"] == 1
+        assert payload["counts"]["client"] == 3
+
+
+async def test_readback_rolls_back_a_half_applied_erasure(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Simulate a write step that silently does nothing (the fence-removal
+    case): the post-apply read-back must fire and roll the WHOLE transaction
+    back - no half-erasure, no ledger row. Delete the read-back block and
+    this test fails: apply would commit and report success."""
+    env = await _seed(engine)
+    async with engine.connect() as c:
+        before = await _snapshot(c)
+    real = erasure._apply_sql
+
+    def broken(rule: Any) -> str:
+        if rule.name == "pat_owner":
+            return "SELECT 1"  # the delete does nothing
+        return real(rule)
+
+    monkeypatch.setattr(erasure, "_apply_sql", broken)
+    with pytest.raises(ErasureFenceError) as exc:
+        await _apply(env, engine)
+    assert "pat_owner" in str(exc.value)
+    async with engine.connect() as c:
+        assert await _snapshot(c) == before, "read-back fired but rows were written"
+
+
+async def test_dry_run_refuses_role_without_bypassrls() -> None:
+    """The app role (NOBYPASSRLS) must be refused fail-closed, not used to
+    'erase' one visible workspace's worth of a person."""
+    app_dsn = os.environ.get("TPO_TEST_DATABASE_URL")
+    if not app_dsn:
+        pytest.skip("TPO_TEST_DATABASE_URL not set")
+    if app_dsn.startswith("postgresql://"):
+        app_dsn = "postgresql+asyncpg://" + app_dsn.removeprefix("postgresql://")
+    engine = create_async_engine(app_dsn, poolclass=None)
+    try:
+        async with engine.connect():
+            pass
+    except Exception as exc:  # noqa: BLE001
+        await engine.dispose()
+        pytest.skip(f"app-role test DB unreachable: {exc}")
+    try:
+        with pytest.raises(ErasureRefusalError) as exc:
+            await plan_person_erasure(
+                engine, person_id=f"nobody-{uuid4()}", workspace_id=uuid4()
+            )
+        assert "BYPASSRLS" in str(exc.value)
+    finally:
+        await engine.dispose()
