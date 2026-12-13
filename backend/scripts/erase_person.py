@@ -59,7 +59,7 @@ def _owner_url(explicit: str | None) -> str:
 
 def _print_report(report: ErasureReport, *, workspace: str) -> int:
     mode = "DRY RUN (nothing written)" if report.dry_run else "APPLIED"
-    print(f"person-erasure — {mode}")
+    print(f"person-erasure - {mode}")
     print(f"person sha256: {report.person_sha256}")
     print(f"ledger workspace: {workspace}")
     if report.no_op:
