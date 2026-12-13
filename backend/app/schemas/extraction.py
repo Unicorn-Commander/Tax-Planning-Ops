@@ -55,6 +55,33 @@ class ExtractedReturnRead(BaseModel):
     overall_confidence: float | None
     extraction_raw: dict[str, Any]
     fields: list[ExtractedFieldRead]
+    extraction_reason: str | None = None
+    extraction_page_errors: list[int] = Field(default_factory=list)
+
+
+class ExtractedReturnListItem(BaseModel):
+    """TPO-OCR-MASK-1 (CLOP-1210A-144 A): the LIST-route item. Carries every
+    field the review screens read from ``GET /extracted-returns`` EXCEPT
+    ``extraction_raw`` - the raw OCR (SSN/TIN boxes included) never leaves the
+    detail route, where it is role-gated and masked.
+
+    A-1 (review 4621): the review screen's extraction-failure banner reads
+    ``extraction_raw.reason`` / ``extraction_raw.page_errors`` from the LIST
+    item, so those two NON-PII diagnostics (the OCR reason string never
+    carries document content, see integrations/ocr_qwenvl.py; page_errors is
+    a list of page numbers) are exposed as their own fields instead. The
+    route fills them (with shape masking on the reason, belt and braces)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    client_tax_year_id: UUID
+    form_type: str
+    extraction_status: str
+    overall_confidence: float | None
+    fields: list[ExtractedFieldRead]
+    extraction_reason: str | None = None
+    extraction_page_errors: list[int] = Field(default_factory=list)
 
 
 class CorrectFieldRequest(BaseModel):
