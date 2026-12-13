@@ -53,7 +53,12 @@ from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+)
 
 # The pseudonym prefix. "erased:<sha256-hex>" is 71 chars: every person
 # column here is String(255).
@@ -66,6 +71,9 @@ ERASED_PREFIX = "erased:"
 LEDGER_RESOURCE = "person-erasure-v1"
 LEDGER_EVENT = "person.erased"
 LEDGER_ACTOR = "operator:erase-person"
+
+# Refuse (not hang) on lock contention inside the apply transaction.
+LOCK_TIMEOUT = "5s"
 
 Action = Literal["tombstone", "delete", "anonymize"]
 
@@ -181,7 +189,7 @@ def erased_token(subject: str) -> str:
     return ERASED_PREFIX + hashlib.sha256(subject.encode("utf-8")).hexdigest()
 
 
-async def require_rls_bypass(conn: AsyncConnection) -> None:
+async def require_rls_bypass(conn: AsyncConnection | AsyncSession) -> None:
     """Fail closed unless the connected role truly bypasses RLS (owner role /
     documented system client). A NOBYPASSRLS session would silently count only
     one workspace's rows and "erase" a person into a partial half-state, so we
@@ -226,7 +234,7 @@ async def assert_read_only_fence(conn: AsyncConnection) -> None:
 
 
 async def _membership_rows(
-    conn: AsyncConnection, keys: Sequence[str]
+    conn: AsyncConnection | AsyncSession, keys: Sequence[str]
 ) -> list[tuple[str, Any, str]]:
     """(workspace_id, deleted_at, role) for every membership row stored under
     any of the person's keys, active or tombstoned, across ALL workspaces
@@ -241,7 +249,7 @@ async def _membership_rows(
     return [tuple(r) for r in rows.all()]
 
 
-async def _already_erased(conn: AsyncConnection, anchor: UUID) -> bool:
+async def _already_erased(conn: AsyncConnection | AsyncSession, anchor: UUID) -> bool:
     """Was this person already erased? The ledger is the record of record:
     one append-only row per erased person, findable by its deterministic
     aggregate id. A skip on this read is fail-closed by the caller treating
@@ -256,7 +264,7 @@ async def _already_erased(conn: AsyncConnection, anchor: UUID) -> bool:
     return found is not None
 
 
-async def _count_rule(conn: AsyncConnection, rule: Rule, keys: Sequence[str]) -> int:
+async def _count_rule(conn: AsyncConnection | AsyncSession, rule: Rule, keys: Sequence[str]) -> int:
     """Rows this rule would touch. The table/column come from the frozen Rule
     objects above, never from user input."""
     value = await conn.scalar(
@@ -270,7 +278,7 @@ async def _count_rule(conn: AsyncConnection, rule: Rule, keys: Sequence[str]) ->
 
 
 async def _evaluate_guards(
-    conn: AsyncConnection,
+    conn: AsyncConnection | AsyncSession,
     report: ErasureReport,
     rows: list[tuple[str, Any, str]],
     *,
@@ -294,6 +302,14 @@ async def _evaluate_guards(
         report.refusals.append(
             f"workspace {workspace_id} is not one this person has or had a "
             f"membership in (their workspaces: {', '.join(report.workspaces)})"
+        )
+    elif not await conn.scalar(
+        text("SELECT 1 FROM workspaces WHERE id = :ws"), {"ws": str(workspace_id)}
+    ):
+        # membership.workspace_id carries no FK; the ledger row's does.
+        report.refusals.append(
+            f"workspace {workspace_id} has no workspaces row: the ledger row "
+            "cannot chain to it; resolve the orphan first"
         )
 
     if report.other_active_workspaces and not all_workspaces:
@@ -359,4 +375,107 @@ async def plan_person_erasure(
             report.no_op = True
         for rule in rules:
             report.plans.append(RulePlanRow(rule=rule, matches=await _count_rule(conn, rule, keys)))
+    return report
+
+
+def _apply_sql(rule: Rule) -> str:
+    """The write statement for one rule (identifiers come from the frozen
+    Rule objects, never from input)."""
+    if rule.action == "tombstone":
+        return (  # noqa: S608
+            f"UPDATE {rule.table} SET {rule.column} = :anon, "  # noqa: S608
+            f"deleted_at = COALESCE(deleted_at, now()) WHERE {rule.column} = :key"
+        )
+    if rule.action == "delete":
+        return f"DELETE FROM {rule.table} WHERE {rule.column} = :key"  # noqa: S608
+    return f"UPDATE {rule.table} SET {rule.column} = :anon WHERE {rule.column} = :key"  # noqa: S608
+
+
+async def run_person_erasure(
+    engine: AsyncEngine,
+    *,
+    person_id: str,
+    workspace_id: UUID,
+    extra_keys: Sequence[str] = (),
+    all_workspaces: bool = False,
+    apply: bool = False,
+    hold_check: str | None = None,
+    rules: Sequence[Rule] = DEFAULT_RULES,
+) -> ErasureReport:
+    """The erase-person command. Default: DRY RUN (see
+    ``plan_person_erasure``), writes nothing. With ``apply``: ONE serializable
+    transaction with a lock timeout that:
+
+    * refuses without ``hold_check`` (the operator's legal-hold reference, or
+      the literal ``none-found``; it is recorded in the ledger),
+    * refuses when ``workspace_id`` is not a workspace the person has or had a
+      membership in, refuses active memberships in other workspaces unless
+      ``all_workspaces``, refuses to orphan a workspace from its last active
+      owner, and refuses a role that does not BYPASSRLS,
+    * applies every rule for every key of the person, then READS BACK that no
+      row in any destructive rule's table still matches any key, and records
+      exactly ONE ledger row on the existing audit mechanism.
+
+    Any SQL error propagates and the transaction rolls back whole: a failed
+    statement inside this transaction must never be swallowed (PostgreSQL
+    would reject every later statement anyway)."""
+    if not apply:
+        return await plan_person_erasure(
+            engine,
+            person_id=person_id,
+            workspace_id=workspace_id,
+            extra_keys=extra_keys,
+            all_workspaces=all_workspaces,
+            rules=rules,
+        )
+    if not hold_check or not hold_check.strip():
+        raise ErasureRefusalError(
+            "apply requires --hold-check <ref|none-found>: name the legal-hold "
+            "check you ran (or none-found); the reference is recorded in the ledger"
+        )
+
+    keys = tuple(dict.fromkeys((person_id, *extra_keys)))
+    sha = person_sha256(person_id)
+    anchor = ledger_anchor(sha)
+
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with session_factory() as session:
+        async with session.begin():
+            await session.execute(text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+            await session.execute(text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
+            await require_rls_bypass(session)
+
+            report = ErasureReport(
+                person_sha256=sha,
+                dry_run=False,
+                no_op=False,
+                plans=[],
+                workspaces=[],
+                other_active_workspaces=[],
+            )
+            if await _already_erased(session, anchor):
+                # Repeat apply: the ledger says this person is already erased.
+                # No second ledger row, no writes at all.
+                report.no_op = True
+                return report
+
+            rows = await _membership_rows(session, keys)
+            await _evaluate_guards(
+                session,
+                report,
+                rows,
+                workspace_id=workspace_id,
+                all_workspaces=all_workspaces,
+            )
+            if report.refusals:
+                raise ErasureRefusalError("; ".join(report.refusals))
+
+            for rule in rules:
+                matches = await _count_rule(session, rule, keys)
+                report.plans.append(RulePlanRow(rule=rule, matches=matches))
+                for key in keys:
+                    await session.execute(
+                        text(_apply_sql(rule)),  # noqa: S608
+                        {"key": key, "anon": erased_token(key)},
+                    )
     return report
