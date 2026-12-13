@@ -7,14 +7,11 @@ never rewritten.
 
 Rules:
   * a PII-class KEY is C-1 (review 4621) TOKEN-AWARE: camelCase is split
-    (``recipientTIN`` -> recipient + TIN) and the key is PII-class when a
-    token is ``ssn`` / ``tin`` / ``ein`` / ``fein`` / ``taxid``, the compacted
-    key contains ``taxpayer`` (``taxpayer_id``), or the compacted key spells
-    "social security" followed by an id word (``social_security_number`` -
-    but NOT ``social_security_benefits``, which is a money box); a bare
-    substring no longer matches, so ``reinvested_dividends`` (contains "ein")
-    and ``social_security_benefits`` (contains "social") serve their figures
-    verbatim;
+    (``recipientTIN`` -> recipient + TIN). Identity tokens, glued suffixes
+    (``spousessn``), plural and numbered forms (``ssns``, ``SSN4``), and
+    ``socialSecurity`` / employer identification names count as PII. Money
+    boxes such as ``reinvested_dividends`` and ``social_security_benefits``
+    keep their figures;
   * a PII-class VALUE is any string, at any depth, containing a 9-digit
     SSN/EIN shape (``nnn-nn-nnnn``, ``nn-nnnnnnn`` or nine bare digits);
     B-1 (review 4621): the separators between the digit groups may be spaces,
@@ -41,8 +38,9 @@ from typing import Any
 # contains "ein" and ``social_security_benefits`` contains "social", so real
 # money boxes were masked. Keys are now split into tokens (camelCase split +
 # non-alphanumeric split) and matched as TOKENS.
-_PII_TOKENS = frozenset({"ssn", "tin", "ein", "fein", "taxid"})
-_SOCIAL_ID_RE = re.compile(r"socialsecurity(?:number|no|num|ssn|id)")
+_PII_TOKENS = frozenset({"ssn", "tin", "ein", "fein", "itin", "atin", "taxid"})
+_GLUED_ID_RE = re.compile(r"(?:ssn|ein|tin)(?:s|\d+)?$")
+_SOCIAL_ID_RE = re.compile(r"socialsecurity(?:$|number|no|num|ssn|id)")
 _BANK_TOKENS = frozenset({"account", "routing", "aba", "acct"})
 # B-1 (review 4621): a 9-digit run is found with digit lookarounds (NOT ``\b``,
 # which does not fire between word characters, so ``SSN900001234`` and
@@ -66,10 +64,15 @@ def is_pii_key(key: str) -> bool:
     """True for an SSN/TIN/EIN/taxpayer-id-class field name (token-aware; see
     the C-1 note above the token tables)."""
     tokens = _key_tokens(key)
-    if _PII_TOKENS.intersection(tokens):
+    if _PII_TOKENS.intersection(tokens) or any(_GLUED_ID_RE.search(token) for token in tokens):
         return True
     compact = "".join(tokens)
-    return "taxpayer" in compact or "taxid" in compact or bool(_SOCIAL_ID_RE.search(compact))
+    return (
+        "taxpayer" in compact
+        or "taxid" in compact
+        or "employeridentification" in compact
+        or bool(_SOCIAL_ID_RE.search(compact))
+    )
 
 
 def is_bank_key(key: str) -> bool:

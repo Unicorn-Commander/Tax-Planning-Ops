@@ -604,3 +604,18 @@ def test_c1_key_matching_is_token_aware_and_camel_case_safe() -> None:
     for key in ("account_number", "routing_number", "aba_routing", "acct_no", "bankAccount"):
         assert is_bank_key(key), key
     assert not is_bank_key("discount")
+
+
+def test_n2_glued_and_variant_identity_keys_are_masked() -> None:
+    from app.services.pii_mask import is_pii_key, mask_json
+
+    identity_keys = (
+        "spousessn", "payerssn", "recipientssn", "ssns", "SSN4", "EINs",
+        "socialSecurity", "itin", "ITIN", "atin", "employer_identification_number",
+    )
+    for key in identity_keys:
+        assert is_pii_key(key), key
+        assert mask_json({key: "abc90000"}) == {key: "***-**-0000"}
+    for money_key in ("reinvested_dividends", "social_security_benefits"):
+        assert not is_pii_key(money_key)
+        assert mask_json({money_key: "24000.00"}) == {money_key: "24000.00"}
