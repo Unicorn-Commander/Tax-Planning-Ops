@@ -492,6 +492,27 @@ def test_b1_masker_catches_every_review_shape() -> None:
         assert "90000" not in str(out)
 
 
+def test_n1_ocr_separator_variants_are_shape_masked() -> None:
+    from app.services.pii_mask import mask_json, mask_text, sanitize_field_text
+
+    ssn_shapes = (
+        "900  00  1234",
+        "900 - 00 - 1234",
+        "900/00/1234",
+        "900\u201000\u20101234",
+        "900\u201100\u20111234",
+        "900\u221200\u22121234",
+    )
+    for shape in ssn_shapes:
+        assert mask_text(shape) == "***-**-1234"
+        assert sanitize_field_text("notes", shape) == "***-**-1234"
+        assert mask_json({"notes": shape}) == {"notes": "***-**-1234"}
+    assert mask_text("12 - 3456789") == "**-***6789"
+    assert mask_json([{"label": "Your social security number", "value": ssn_shapes[0]}]) == [
+        {"label": "Your social security number", "value": "***-**-1234"}
+    ]
+
+
 # ---------------------------------------------------------------------------
 # B-2 (review 4621): PATCH /extracted-fields must not echo raw PII value_text.
 # ---------------------------------------------------------------------------

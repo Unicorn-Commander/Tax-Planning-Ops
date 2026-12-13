@@ -47,9 +47,9 @@ _BANK_TOKENS = frozenset({"account", "routing", "aba", "acct"})
 # B-1 (review 4621): a 9-digit run is found with digit lookarounds (NOT ``\b``,
 # which does not fire between word characters, so ``SSN900001234`` and
 # ``id_900001234`` slipped through) and any of these separators between the
-# groups: whitespace, dot, hyphen, en/em dash, underscore. The EIN pass runs
+# groups: whitespace, punctuation, Unicode dashes, or underscores. The EIN pass runs
 # after the SSN pass so a bare 9-digit run never reads as EIN.
-_SEP = r"[\s.\-\u2013\u2014_]"
+_SEP = r"(?:\s*[.\-_/\u2010-\u2015\u2212]\s*|\s+)"
 _SSN_SHAPE_RE = re.compile(rf"(?<!\d)(\d{{3}}){_SEP}?(\d{{2}}){_SEP}?(\d{{4}})(?!\d)")
 _EIN_SHAPE_RE = re.compile(rf"(?<!\d)(\d{{2}}){_SEP}?(\d{{7}})(?!\d)")
 
