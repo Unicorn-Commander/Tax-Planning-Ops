@@ -4,9 +4,11 @@ Skips unless TPO_TEST_OWNER_DATABASE_URL points at a migrated DB whose DSN
 authenticates as the BYPASSRLS owner/migration role (CI sets it, and CI FAILS
 if this file skips). Every test seeds its own random-keyed people and
 workspaces, asserts exact outcomes, and fails if the fence it guards (READ
-ONLY dry-run, hold-check, workspace scope, --all-workspaces, last owner,
-BYPASSRLS, post-apply read-back, ledger content, audit immutability) were
-removed. Nothing here drops, truncates or alters anything.
+ONLY dry-run, hold-check, workspace scope,
+--all-workspaces, last owner, BYPASSRLS, post-apply read-back, ledger
+content, audit immutability, the post-erasure removal fence and its 0027
+tombstone policy) were removed. Nothing here drops, truncates or alters
+anything.
 """
 
 from __future__ import annotations
@@ -14,12 +16,18 @@ from __future__ import annotations
 import hashlib
 import os
 from collections.abc import AsyncIterator
+from datetime import timedelta
 from typing import Any
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from app.services import erasure
 from app.services.audit import append_audit_event, verify_audit_chain
@@ -613,11 +621,9 @@ async def test_readback_rolls_back_a_half_applied_erasure(
 async def test_dry_run_refuses_role_without_bypassrls() -> None:
     """The app role (NOBYPASSRLS) must be refused fail-closed, not used to
     'erase' one visible workspace's worth of a person."""
-    app_dsn = os.environ.get("TPO_TEST_DATABASE_URL")
+    app_dsn = _app_dsn()
     if not app_dsn:
         pytest.skip("TPO_TEST_DATABASE_URL not set")
-    if app_dsn.startswith("postgresql://"):
-        app_dsn = "postgresql+asyncpg://" + app_dsn.removeprefix("postgresql://")
     engine = create_async_engine(app_dsn, poolclass=None)
     try:
         async with engine.connect():
@@ -633,3 +639,155 @@ async def test_dry_run_refuses_role_without_bypassrls() -> None:
         assert "BYPASSRLS" in str(exc.value)
     finally:
         await engine.dispose()
+
+
+def _app_dsn() -> str | None:
+    dsn = os.environ.get("TPO_TEST_DATABASE_URL")
+    if dsn and dsn.startswith("postgresql://"):
+        dsn = "postgresql+asyncpg://" + dsn.removeprefix("postgresql://")
+    return dsn
+
+
+async def test_erased_tombstone_still_counts_as_removed_for_the_fence(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E1 (owner view): an erased membership keeps its row as the
+    anti-resurrection fence, so the removal fence must still read the RAW key
+    as removed. Gut the erased_token matching in workspaces.membership_states
+    and the tombstone becomes an invisible "no row at all": this returns the
+    empty set and fails."""
+    from app.services import workspaces
+
+    env = await _seed(engine)
+    await _apply(env, engine)
+    monkeypatch.setattr(
+        workspaces,
+        "async_session_maker",
+        async_sessionmaker(engine, expire_on_commit=False),
+    )
+    removed = await workspaces.removed_workspace_ids(
+        [env["victim"]], (env["ws1"], env["ws2"], env["ws3"])
+    )
+    assert removed == {env["ws1"], env["ws2"]}
+    assert await workspaces.membership_is_removed([env["victim"]], env["ws2"])
+    # nobody else is affected: the boss keeps ws1+ws3, the colleague keeps ws1
+    boss_gone = await workspaces.removed_workspace_ids([env["boss"]], (env["ws1"], env["ws3"]))
+    assert boss_gone == set()
+    colleague_gone = await workspaces.removed_workspace_ids([env["colleague"]], (env["ws1"],))
+    assert colleague_gone == set()
+
+
+async def test_app_role_fence_sees_its_own_erased_tombstone(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E1 (app-role view, migration 0027): the fence reads on the NOBYPASSRLS
+    app role, so the SELECT policy must expose a caller's OWN tombstone
+    (pseudonym computed from current_uc_uid()) and nothing else. Drop 0027 and
+    the fence reads an erased person as no-row; widen it past the caller's own
+    pseudonym and the colleague/boss row counts change."""
+    from app.services import workspaces
+
+    app_dsn = _app_dsn()
+    if not app_dsn:
+        pytest.skip("TPO_TEST_DATABASE_URL not set")
+    env = await _seed(engine)
+    await _apply(env, engine)
+    app_engine = create_async_engine(app_dsn, poolclass=None)
+    try:
+        monkeypatch.setattr(
+            workspaces,
+            "async_session_maker",
+            async_sessionmaker(app_engine, expire_on_commit=False),
+        )
+        removed = await workspaces.removed_workspace_ids(
+            [env["victim"]], (env["ws1"], env["ws2"], env["ws3"])
+        )
+        assert removed == {env["ws1"], env["ws2"]}
+        async with AsyncSession(app_engine) as s:
+            await s.execute(
+                text("SELECT set_config('app.uc_uid', :v, true)"), {"v": env["colleague"]}
+            )
+            assert int(await s.scalar(text("SELECT count(*) FROM workspace_membership"))) == 1
+            await s.execute(
+                text("SELECT set_config('app.uc_uid', :v, true)"), {"v": env["boss"]}
+            )
+            assert int(await s.scalar(text("SELECT count(*) FROM workspace_membership"))) == 2
+            await s.execute(
+                text("SELECT set_config('app.uc_uid', :v, true)"), {"v": env["victim"]}
+            )
+            assert int(await s.scalar(text("SELECT count(*) FROM workspace_membership"))) == 2
+    finally:
+        await app_engine.dispose()
+
+
+async def test_pre_erasure_invitation_cannot_resurrect_an_erased_person(
+    engine: AsyncEngine,
+) -> None:
+    """E1 (members.py fence): an invitation whose journal instant predates the
+    erasure must be refused by _refuse_if_invited_before_removal even though
+    the person's raw row is gone, and the definer's fresh row must roll back.
+    Without the erased_token matching the committed check sees no removal,
+    the accept SUCCEEDS and this fails."""
+    from app.services.members import InvalidInvitationError, accept_invitation
+
+    env = await _seed(engine)
+    await _apply(env, engine)
+    raw = "invitation-" + uuid4().hex
+    async with engine.begin() as c:
+        erased_at = await c.scalar(
+            text(
+                "SELECT max(deleted_at) FROM workspace_membership WHERE user_uc_uid = :a"
+            ),
+            {"a": erased_token(env["victim"])},
+        )
+        assert erased_at is not None
+        # the definer's fixed TTL puts creation at erased_at - 3 days: pre-erasure
+        expires_at = erased_at + timedelta(days=4)
+        inv_id = (
+            await c.execute(
+                text(
+                    "INSERT INTO workspace_invitation (workspace_id, token_hash, "
+                    "expires_at, created_by_uc_uid, invitee_uc_uid) "
+                    "VALUES (:w, :h, :exp, :by, :inv) RETURNING id"
+                ),
+                {
+                    "w": str(env["ws1"]),
+                    "h": hashlib.sha256(raw.encode()).hexdigest(),
+                    "exp": expires_at,
+                    "by": env["boss"],
+                    "inv": env["victim"],
+                },
+            )
+        ).scalar_one()
+    async with AsyncSession(engine) as s:
+        await append_audit_event(
+            s,
+            workspace_id=env["ws1"],
+            actor_uc_uid=env["boss"],
+            event_type="workspace.invitation.created",
+            aggregate_type="workspace_invitation",
+            aggregate_id=inv_id,
+            payload={"expires_at": expires_at.isoformat(), "role": "member"},
+        )
+        await s.commit()
+    async with AsyncSession(engine) as s:
+        with pytest.raises(InvalidInvitationError) as exc:
+            await accept_invitation(
+                s,
+                workspace_id=env["ws1"],
+                actor_uc_uid=env["victim"],
+                raw_token=raw,
+                subject_keys=(env["victim"],),
+            )
+    assert "before your removal" in str(exc.value)
+    async with engine.connect() as c:
+        assert (
+            await c.scalar(
+                text(
+                    "SELECT count(*) FROM workspace_membership WHERE workspace_id = :w "
+                    "AND user_uc_uid = :u AND deleted_at IS NULL"
+                ),
+                {"w": str(env["ws1"]), "u": env["victim"]},
+            )
+            == 0
+        )

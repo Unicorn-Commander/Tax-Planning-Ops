@@ -230,7 +230,12 @@ async def _refuse_if_invited_before_removal(
     Both instants are database times: deleted_at, and the invitation's creation
     taken from the definer's expiry (created + the fixed TTL) in its journal
     event. The app role cannot read workspace_invitation, and the journal is
-    append-only and written with the invitation. No event: refused."""
+    append-only and written with the invitation. No event: refused.
+
+    A TPO-ERASE-1 erasure counts as a removal here: membership_states matches
+    each key's erased pseudonym too, so an invitation predating the erasure
+    cannot walk an erased person back into the workspace (the definer's fresh
+    row rolls back with this refusal)."""
     engine = AsyncEngine(db.get_bind().engine)
     async with AsyncSession(engine) as committed:
         states = await membership_states(committed, subject_keys, (workspace_id,))
