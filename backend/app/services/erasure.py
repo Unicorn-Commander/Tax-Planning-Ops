@@ -77,6 +77,14 @@ LEDGER_ACTOR = "operator:erase-person"
 # Refuse (not hang) on lock contention inside the apply transaction.
 LOCK_TIMEOUT = "5s"
 
+# PostgreSQL's read_only_sql_transaction: the ONLY error the dry-run fence
+# probe may see as proof that the fence is in place.
+READ_ONLY_SQLSTATE = "25006"
+
+# The probe statement of assert_read_only_fence (a module constant so a test
+# can point it at a missing table and prove which SQLSTATEs get swallowed).
+FENCE_PROBE_SQL = "UPDATE workspaces SET name = name WHERE id = CAST(:zero AS uuid)"
+
 Action = Literal["tombstone", "delete", "anonymize"]
 
 
@@ -211,20 +219,28 @@ async def assert_read_only_fence(conn: AsyncConnection) -> None:
     """Actively verify the current transaction is READ ONLY.
 
     A zero-row UPDATE is executed against a sentinel id inside its own
-    SAVEPOINT. Under READ ONLY PostgreSQL raises 25006 before touching a row
-    and the savepoint rolls the abort back; if the UPDATE SUCCEEDS the fence
-    is gone and this raises ``ErasureFenceError`` so a "dry run" that could
-    write never reports success. The SQL error is not swallowed: it IS the
-    signal, and it is unwound with the savepoint so the (read-only, always
-    rolled back) dry-run transaction stays usable for the counting reads."""
+    SAVEPOINT. Under READ ONLY PostgreSQL raises SQLSTATE 25006
+    (read_only_sql_transaction) before touching a row and the savepoint rolls
+    the abort back; if the UPDATE SUCCEEDS the fence is gone and this raises
+    ``ErasureFenceError`` so a "dry run" that could write never reports
+    success. ONLY SQLSTATE 25006 is treated as the fence firing: any OTHER
+    SQL error (a missing table, a dropped permission, a syntax problem) is a
+    broken probe, not a read-only refusal, so it is re-raised rather than
+    mistaken for a working fence (which would let a dry run silently proceed
+    in a read-write transaction). The 25006 abort is unwound with the
+    savepoint so the (read-only, always rolled back) dry-run transaction stays
+    usable for the counting reads."""
     await conn.execute(text("SAVEPOINT erase_fence_probe"))
     try:
-        await conn.execute(
-            text("UPDATE workspaces SET name = name WHERE id = CAST(:zero AS uuid)"),
-            {"zero": str(uuid.UUID(int=0))},
-        )
+        await conn.execute(text(FENCE_PROBE_SQL), {"zero": str(uuid.UUID(int=0))})
         wrote = True
-    except DBAPIError:
+    except DBAPIError as exc:
+        pgerr = getattr(exc, "orig", None)
+        sqlstate = getattr(pgerr, "sqlstate", None)
+        if callable(sqlstate):
+            sqlstate = sqlstate()
+        if sqlstate != READ_ONLY_SQLSTATE:
+            raise
         wrote = False
     finally:
         await conn.execute(text("ROLLBACK TO SAVEPOINT erase_fence_probe"))

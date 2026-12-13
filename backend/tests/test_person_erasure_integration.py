@@ -4,7 +4,7 @@ Skips unless TPO_TEST_OWNER_DATABASE_URL points at a migrated DB whose DSN
 authenticates as the BYPASSRLS owner/migration role (CI sets it, and CI FAILS
 if this file skips). Every test seeds its own random-keyed people and
 workspaces, asserts exact outcomes, and fails if the fence it guards (READ
-ONLY dry-run, hold-check, workspace scope,
+ONLY dry-run with its 25006-only probe, hold-check, workspace scope,
 --all-workspaces, last owner, BYPASSRLS, post-apply read-back, ledger
 content, audit immutability, the post-erasure removal fence and its 0027
 tombstone policy) were removed. Nothing here drops, truncates or alters
@@ -22,6 +22,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -791,3 +792,26 @@ async def test_pre_erasure_invitation_cannot_resurrect_an_erased_person(
             )
             == 0
         )
+
+
+async def test_read_only_fence_probe_accepts_only_the_read_only_sqlstate(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2: a probe failure that is NOT read_only_sql_transaction (here a
+    missing table inside a READ WRITE transaction) is a broken probe and must
+    propagate, not be swallowed as "the fence held". With the catch-all
+    restored this gets read as wrote=False and NOTHING raises -> fails."""
+    # the real probe in a READ ONLY txn: 25006 fires, is accepted, all quiet
+    async with engine.begin() as c:
+        await c.execute(text("SET TRANSACTION READ ONLY"))
+        await erasure.assert_read_only_fence(c)
+    monkeypatch.setattr(
+        erasure, "FENCE_PROBE_SQL", "UPDATE erase_probe_missing_table SET x = 1"
+    )
+    async with engine.begin() as c:
+        with pytest.raises(DBAPIError) as exc:
+            await erasure.assert_read_only_fence(c)
+    state = getattr(exc.value.orig, "sqlstate", None)
+    if callable(state):
+        state = state()
+    assert state == "42P01"
