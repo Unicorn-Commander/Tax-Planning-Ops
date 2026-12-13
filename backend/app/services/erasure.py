@@ -60,6 +60,8 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
 )
 
+from app.services.audit import append_audit_event
+
 # The pseudonym prefix. "erased:<sha256-hex>" is 71 chars: every person
 # column here is String(255).
 ERASED_PREFIX = "erased:"
@@ -478,4 +480,38 @@ async def run_person_erasure(
                         text(_apply_sql(rule)),  # noqa: S608
                         {"key": key, "anon": erased_token(key)},
                     )
+
+            # Post-apply read-back INSIDE the transaction: zero rows in every
+            # destructive rule's table may still match any of the person's
+            # keys. A miss rolls the whole erasure back rather than commit a
+            # half-erasure with a "success" ledger row.
+            leftover = [
+                rule.name for rule in rules if await _count_rule(session, rule, keys) > 0
+            ]
+            if leftover:
+                raise ErasureFenceError(
+                    "post-apply read-back still found rows matching the person's "
+                    f"keys in: {', '.join(leftover)}; rolling the transaction back"
+                )
+
+            # Exactly ONE ledger row on the existing audit mechanism (append-
+            # only, hash-chained). sha256 of the person id, per-table counts,
+            # the hold-check reference; no raw id, no content, no emails.
+            counts: dict[str, int] = {}
+            for plan in report.plans:
+                counts[plan.rule.table] = counts.get(plan.rule.table, 0) + plan.matches
+            await append_audit_event(
+                session,
+                workspace_id=workspace_id,
+                actor_uc_uid=LEDGER_ACTOR,
+                event_type=LEDGER_EVENT,
+                aggregate_type=LEDGER_RESOURCE,
+                aggregate_id=anchor,
+                payload={
+                    "person_sha256": sha,
+                    "counts": counts,
+                    "hold_check": hold_check.strip(),
+                },
+            )
+            report.ledger_written = True
     return report
