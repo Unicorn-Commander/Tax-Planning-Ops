@@ -245,8 +245,11 @@ async def verify_caller_workspace_access(
 
     This is what makes a link safe: AO floors a trusted M2M caller (TPO's
     service token) to viewer on ANY workspace, so only the caller's own token
-    answers honestly about membership. True only on HTTP 200; every other
-    answer (non-200, unreachable, no bearer at all) fails closed to False.
+    answers honestly about membership. True only on HTTP 200; a real refusal
+    answer (a 4xx such as 401/403/404, or no bearer at all) fails closed to
+    False. An outage is NOT a refusal: a connection error or a 408/429/5xx
+    status raises AccountingOpsUnavailableError (mapped to a retryable 503
+    by the API) instead of reading as "not a member" (TPO-ERRMASK-FIX-1b).
 
     Contract this relies on (verified on Accounting-Ops main): the AO route
     ``GET /api/workspaces/{workspace_id}`` (app/api/workspaces.py) depends on
@@ -268,8 +271,14 @@ async def verify_caller_workspace_access(
     try:
         async with httpx.AsyncClient(timeout=settings.ACCOUNTING_OPS_TIMEOUT_SECONDS) as client:
             resp = await client.get(url, headers={"Authorization": f"Bearer {bearer}"})
-    except httpx.HTTPError:
-        return False
+    except httpx.HTTPError as exc:
+        raise AccountingOpsUnavailableError(
+            f"could not reach Accounting-Ops ({type(exc).__name__})"
+        ) from exc
+    if resp.status_code in (408, 429) or resp.status_code >= 500:
+        raise AccountingOpsUnavailableError(
+            f"Accounting-Ops did not answer (status {resp.status_code})"
+        )
     return resp.status_code == 200
 
 
