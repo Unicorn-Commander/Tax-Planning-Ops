@@ -35,6 +35,7 @@ from uuid import uuid4
 
 import pytest
 
+from app.services import memo as memo_svc
 from app.services import strategist as strat
 
 WS = uuid4()
@@ -255,3 +256,31 @@ async def test_fix1_changed_inputs_bill_a_fresh_memo(
     assert len(chat_calls) == 2, "changed inputs must regenerate the memo"
     assert third["memo"] == "MODEL MEMO v2"
     assert third["memo_available"] is True
+
+
+# --------------------------------------------------------------------------- #
+# FIX-2: POST /strategist/run — the TPO-F92-CONFIRM replay guard must fire
+# BEFORE the LLM call, so a replayed run bills nothing extra.
+# --------------------------------------------------------------------------- #
+async def test_fix2_replayed_run_bills_zero_extra_and_returns_previous(
+    chat_calls: list[list[dict[str, Any]]],
+) -> None:
+    """First run pays once (1 chat). A replay of the same request (double-click,
+    retried POST) must return the PREVIOUS run with ZERO extra chat calls: the
+    guard's rule is unchanged (latest snapshot + payload_hash of findings+memo),
+    it just runs before the authoring now."""
+    db = _HarnessDb()
+    first = await memo_svc.persist_strategist_run(
+        db, workspace_id=WS, actor_uc_uid="advisor-1", tax_year_id=TY, settings=_settings()
+    )
+    assert len(chat_calls) == 1
+    assert first.id is not None
+
+    second = await memo_svc.persist_strategist_run(
+        db, workspace_id=WS, actor_uc_uid="advisor-1", tax_year_id=TY, settings=_settings()
+    )
+    assert len(chat_calls) == 1, (
+        f"replayed run re-billed the LLM ({len(chat_calls)} chat calls)"
+    )
+    assert second.id == first.id
+    assert len(db.runs) == 1  # no second run row, no second draft version
