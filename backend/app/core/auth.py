@@ -487,7 +487,19 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
                 target = await self._other_workspace(claims, uc_uid, user_bearer)
                 header_ws = str(target)
             if self.settings.ENTITLEMENT_CHECK_ENABLED:
-                org_id = await self._entitled_org(claims, target, user_bearer)
+                try:
+                    org_id = await self._entitled_org(
+                        claims, target, user_bearer, raise_unanswered=True
+                    )
+                except EntitlementUnansweredError as exc:
+                    # An outage is not a refusal: Ops-Center gave no answer
+                    # (timeout, connection error, 408/429/5xx, a body that is
+                    # not an answer), so the caller gets a retryable 503, never
+                    # the 403 "not included in your plan" (TPO-ERRMASK-FIX-1a).
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=ENTITLEMENT_UNANSWERED_DETAIL,
+                    ) from exc
                 if org_id is None:
                     raise HTTPException(
                         status_code=status.HTTP_403_FORBIDDEN, detail=NOT_ENTITLED_DETAIL
