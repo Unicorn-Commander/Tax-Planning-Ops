@@ -29,6 +29,7 @@ from app.api.entities import post_entity
 from app.core.config import Settings
 from app.integrations import accounting_ops
 from app.integrations.accounting_ops import (
+    AccountingOpsUnavailableError,
     AccountingOpsWorkspaceNotFoundError,
     fetch_pl,
     fetch_tax_documents,
@@ -143,10 +144,38 @@ async def test_verify_uses_caller_bearer_and_canonical_url(fake_ao) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status_code", [403, 404, 500])
+@pytest.mark.parametrize("status_code", [403, 404])
 async def test_verify_refuses_non_200(fake_ao, status_code: int) -> None:
+    # A real AO answer (a 4xx refusal) is a membership no: False, not an error.
     seen = fake_ao(lambda r: httpx.Response(status_code))
     assert await verify_caller_workspace_access(_settings(), WS, BEARER) is False
+    assert len(seen) == 1
+
+
+def _ao_down(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("fictional connection refused", request=request)
+
+
+@pytest.mark.asyncio
+async def test_verify_unreachable_raises_not_refused(fake_ao) -> None:
+    """TPO-ERRMASK-FIX-1b: AO unreachable is an outage (retryable), never a
+    "not a member" refusal."""
+    seen = fake_ao(_ao_down)
+    with pytest.raises(AccountingOpsUnavailableError):
+        await verify_caller_workspace_access(_settings(), WS, BEARER)
+    assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [408, 429, 500, 503])
+async def test_verify_unanswered_status_raises_not_refused(
+    fake_ao, status_code: int
+) -> None:
+    """TPO-ERRMASK-FIX-1b: an AO status that is no answer (408/429/5xx) raises
+    the unavailable error; only a real 4xx answer refuses."""
+    seen = fake_ao(lambda r: httpx.Response(status_code))
+    with pytest.raises(AccountingOpsUnavailableError):
+        await verify_caller_workspace_access(_settings(), WS, BEARER)
     assert len(seen) == 1
 
 
@@ -400,6 +429,49 @@ async def test_entity_route_403_for_unvisible_workspace(fake_ao) -> None:
         )
     assert exc.value.status_code == 403
     assert "not a member of that Accounting-Ops workspace" in exc.value.detail
+
+
+@pytest.mark.asyncio
+async def test_link_route_503_when_ao_unreachable(fake_ao) -> None:
+    """TPO-ERRMASK-FIX-1b: an AO outage at link time is a retryable 503, never
+    the 403 "not a member", and nothing is stored."""
+    fake_ao(_ao_down)
+    client = _FakeClient()
+    db = _FakeDb(client)
+    db.rows[Client] = client
+    with pytest.raises(HTTPException) as exc:
+        await link_accounting_ops(
+            client.id,
+            AccountingOpsLinkIn(accounting_ops_workspace_id=UUID(WS)),
+            _ctx(),
+            db,
+            _settings(),
+            BEARER,
+        )
+    assert exc.value.status_code == 503
+    assert "not a member" not in str(exc.value.detail)
+    assert client.accounting_ops_workspace_id is None
+    assert not db.flushed
+
+
+@pytest.mark.asyncio
+async def test_entity_route_503_when_ao_down(fake_ao) -> None:
+    """TPO-ERRMASK-FIX-1b: an AO 500 at entity-create time is a retryable 503,
+    never the 403 "not a member", and nothing is stored."""
+    fake_ao(lambda r: httpx.Response(500))
+    db = _FakeDb()
+    with pytest.raises(HTTPException) as exc:
+        await post_entity(
+            uuid4(),
+            BusinessEntityIn(kind="schedule_c", accounting_ops_workspace_id=UUID(WS)),
+            _ctx(),
+            db,
+            _settings(),
+            BEARER,
+        )
+    assert exc.value.status_code == 503
+    assert "not a member" not in str(exc.value.detail)
+    assert not db.flushed
 
 
 def _m2m_ctx() -> AuthContext:

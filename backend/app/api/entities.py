@@ -50,7 +50,8 @@ async def post_entity(
 ) -> BusinessEntity:
     """Create a business entity. An Accounting-Ops link is verified against AO
     with the caller's own bearer before it is stored; a workspace the caller
-    cannot see is refused (403)."""
+    cannot see is refused (403). An Accounting-Ops outage (no answer) is a
+    retryable 503, never that 403 (TPO-ERRMASK-FIX-1b)."""
     try:
         return await create_entity(
             db,
@@ -66,6 +67,10 @@ async def post_entity(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except AccountingOpsUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
 
 
 @router.delete("/{tax_year_id}/business-entities/{entity_id}", status_code=204)
