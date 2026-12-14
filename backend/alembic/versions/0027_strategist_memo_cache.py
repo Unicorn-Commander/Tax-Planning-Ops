@@ -4,11 +4,13 @@ GET /agents/clients/tax-years/{id}/strategist runs the strategist on EVERY
 request, and each call mints a fresh gateway Idempotency-Key, so a page load,
 refresh, proxy retry or a client retrying a lost reply bills the LLM again for
 the same computation. This table caches the LLM-authored memo per
-(workspace, client_tax_year) under ``inputs_digest``: sha256 over the canonical
-JSON of the engine-computed findings the memo narrates (the LLM prompt inputs,
-not the reply). A GET recomputes the (free, deterministic) engine findings; when
-the digest matches a cached row the memo is served without any gateway call;
-a changed digest regenerates and stores a new row.
+(workspace, client_tax_year) under ``inputs_digest``: sha256 over
+LLM_TEXT_MODEL + "\\n" + the full authoring prompt (client name, situation,
+return block, objectives block, trajectory summary, source documents and the
+engine findings; the LLM prompt inputs, not the reply). A GET recomputes the
+(free, deterministic) engine state; when the digest matches a cached row the
+memo is served without any gateway call; a changed digest (edited planning
+profile, new source document, model swap) regenerates and stores a new row.
 
 Additive + workspace-scoped: mirrors the 0012 strategist_run pattern (owner,
 runtime grants, RLS + FORCE with the workspace_isolation policy). Kept separate

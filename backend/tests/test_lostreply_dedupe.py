@@ -7,8 +7,11 @@ computation could pay the gateway twice:
   EVERY request and each call minted a fresh gateway Idempotency-Key, so a page
   load, refresh, proxy retry or a client retrying a lost reply re-billed. The
   authored memo is now cached per (workspace, tax_year) under a digest of the
-  engine-computed findings it narrates; a GET whose digest matches an existing
-  memo is served from the cache (0 gateway calls).
+  FULL authoring prompt plus the model (sha256 over LLM_TEXT_MODEL + "\\n" +
+  _memo_prompt(...): client name, situation, return block, objectives block,
+  trajectory summary, source documents, findings — NOT just the findings, per
+  Kit's round-2 R1); a GET whose digest matches an existing memo is served
+  from the cache (0 gateway calls).
 * FIX-2: the POST /strategist/run replay guard (TPO-F92-CONFIRM) ran AFTER the
   LLM call. The guard's rule is unchanged (same run identity: latest snapshot +
   payload_hash over findings+memo); it is now decided BEFORE the authoring,
@@ -228,6 +231,55 @@ async def test_fix1_second_get_with_unchanged_inputs_bills_once(
     assert first["memo"] == "MODEL MEMO v1"
     assert second["memo"] == "MODEL MEMO v1"
     assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
+
+
+def _profile() -> SimpleNamespace:
+    """A planning profile fake: only ``_objectives_block`` reads it (the
+    goal-aware lever stub returns nothing), so it moves the PROMPT (objectives
+    block) without touching the findings."""
+    return SimpleNamespace(
+        primary_objective="minimize_current_tax", retirement_target_year=2035,
+        liquidity_event="none", liquidity_event_year=None,
+        liquidity_event_amount_cents=None, charitable_intent="none",
+        annual_giving_cents=None, estate_priority="none",
+        planned_relocation_state=None, relocation_year=None,
+        roth_preference="no_preference", risk_tolerance="moderate",
+        cash_flow_sensitivity="low", education_funding=False,
+        business_succession="none", notes="Wants a tax-free retirement.",
+    )
+
+
+async def test_fix1_changed_objectives_block_bills_a_fresh_memo(
+    chat_calls: list[list[dict[str, Any]]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1: the digest covers the WHOLE prompt, not just the findings. Two GETs
+    with everything equal: ONE chat call. Then the advisor edits the planning
+    profile (findings unchanged — the goal stub returns nothing — but the
+    objectives block inside the prompt changes): the next GET must pay the
+    gateway again (2 calls), and a further unchanged GET stays at 2."""
+    db = _HarnessDb()
+    await strat.generate_strategist_memo(
+        db, workspace_id=WS, tax_year_id=TY, settings=_settings()
+    )
+    await strat.generate_strategist_memo(
+        db, workspace_id=WS, tax_year_id=TY, settings=_settings()
+    )
+    assert len(chat_calls) == 1, "identical inputs re-billed the LLM"
+
+    monkeypatch.setattr(strat, "get_profile", _afake(_profile()))
+    third = await strat.generate_strategist_memo(
+        db, workspace_id=WS, tax_year_id=TY, settings=_settings()
+    )
+    assert len(chat_calls) == 2, (
+        "edited planning profile (changed objectives block, equal findings) "
+        "served the stale memo instead of regenerating"
+    )
+    assert third["memo"] == "MODEL MEMO v2"
+    fourth = await strat.generate_strategist_memo(
+        db, workspace_id=WS, tax_year_id=TY, settings=_settings()
+    )
+    assert len(chat_calls) == 2, "unchanged edited inputs must hit the cache"
+    assert fourth["memo"] == "MODEL MEMO v2"
 
 
 async def test_fix1_changed_inputs_bill_a_fresh_memo(
