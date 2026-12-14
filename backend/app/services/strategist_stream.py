@@ -120,7 +120,12 @@ def _engine_done(name: str, summary: str) -> dict[str, Any]:
 
 
 async def stream_strategist_run(
-    db: AsyncSession, *, workspace_id: UUID, tax_year_id: UUID, settings: Any
+    db: AsyncSession,
+    *,
+    workspace_id: UUID,
+    tax_year_id: UUID,
+    settings: Any,
+    idempotency_key: str | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Run the strategist and yield event dicts in order (see module docstring).
 
@@ -382,6 +387,9 @@ async def stream_strategist_run(
         trajectory_summary=trajectory.get("summary") if trajectory.get("available") else None,
         return_block=return_block,
         source_documents_block=_source_documents_block(tax_year),
+        # TPO-LOSTREPLY-FIX-3: forward the optional client Idempotency-Key so
+        # the gateway can dedupe a retried stream request instead of billing it.
+        idempotency_key=idempotency_key,
     )
     if memo is not None:
         yield {"type": "memo", "text": memo}

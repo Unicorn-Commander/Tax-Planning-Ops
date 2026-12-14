@@ -284,3 +284,174 @@ async def test_fix2_replayed_run_bills_zero_extra_and_returns_previous(
     )
     assert second.id == first.id
     assert len(db.runs) == 1  # no second run row, no second draft version
+
+
+# --------------------------------------------------------------------------- #
+# FIX-3: an optional client Idempotency-Key header is passed through to the
+# gateway; without it, behaviour is unchanged (one fresh uuid4 per logical call).
+# --------------------------------------------------------------------------- #
+import httpx  # noqa: E402
+
+from app.core.config import Settings  # noqa: E402
+from app.integrations import llm as llm_mod  # noqa: E402
+from app.services import planning_agent as pa  # noqa: E402
+from app.services import strategist_stream as ss  # noqa: E402
+
+CLIENT_KEY = "client-lostreply-key-9144acd9"
+
+
+def _gateway_settings() -> Settings:
+    return Settings(
+        _env_file=None,
+        LLM_GATEWAY_URL=f"https://{MODEL_HOST}",
+        LLM_TEXT_MODEL="fictional-model",
+    )
+
+
+def _install_gateway(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
+    """httpx.MockTransport (no network): record every gateway request."""
+    seen: list[httpx.Request] = []
+
+    def recording(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "fictional reply"}}]}
+        )
+
+    real = httpx.AsyncClient
+
+    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = httpx.MockTransport(recording)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(llm_mod.httpx, "AsyncClient", factory)
+    return seen
+
+
+def _patch_propose_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub the engine/bracket collaborators propose_plan touches, so only the
+    gateway leg is real (and mocked at the transport)."""
+    monkeypatch.setattr(pa, "_latest_snapshot", _afake(_snapshot()))
+    monkeypatch.setattr(pa, "resolve_bracket_set", _afake(object()))
+    monkeypatch.setattr(
+        pa, "to_engine_config", lambda _bs: SimpleNamespace(standard_deduction_cents=3_220_000)
+    )
+    monkeypatch.setattr(pa, "Form1040Inputs", lambda **_kw: SimpleNamespace())
+    monkeypatch.setattr(pa, "find_opportunities", lambda *a, **k: [SimpleNamespace(
+        name="Max the 401(k)", category="retirement", citation="IRC §402(g)",
+        illustrative_amount_cents=2_300_000, estimated_tax_savings_cents=736_000,
+        marginal_rate_used=Decimal("0.32"), eligibility_note="Subject to plan limits.",
+        model_dump=lambda mode=None: {"name": "Max the 401(k)"},
+    )])
+
+
+async def test_fix3_chat_uses_the_caller_supplied_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = _install_gateway(monkeypatch)
+    reply = await llm_mod.chat(
+        _gateway_settings(), [{"role": "user", "content": "fictional"}],
+        idempotency_key=CLIENT_KEY,
+    )
+    assert reply == "fictional reply"
+    assert len(seen) == 1
+    assert seen[0].headers["idempotency-key"] == CLIENT_KEY
+
+
+async def test_fix3_two_propose_plan_calls_same_client_key_same_gateway_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two propose-plan requests bearing the same client Idempotency-Key: the
+    gateway sees the SAME Idempotency-Key on both calls, so its own dedupe
+    covers a client retrying a lost reply."""
+    _patch_propose_context(monkeypatch)
+    seen = _install_gateway(monkeypatch)
+    db = _HarnessDb()
+    await pa.propose_plan(
+        db, workspace_id=WS, client_tax_year_id=TY,
+        settings=_gateway_settings(), idempotency_key=CLIENT_KEY,
+    )
+    await pa.propose_plan(
+        db, workspace_id=WS, client_tax_year_id=TY,
+        settings=_gateway_settings(), idempotency_key=CLIENT_KEY,
+    )
+    assert len(seen) == 2
+    keys = [r.headers["idempotency-key"] for r in seen]
+    assert keys == [CLIENT_KEY, CLIENT_KEY]
+
+
+async def test_fix3_without_header_behaviour_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No client header: today's behaviour is kept — llm.chat mints one random
+    uuid4 (32 hex) per logical call, and distinct calls get distinct keys
+    (never a payload-derived digest, see llm.py's comment)."""
+    _patch_propose_context(monkeypatch)
+    seen = _install_gateway(monkeypatch)
+    db = _HarnessDb()
+    await pa.propose_plan(db, workspace_id=WS, client_tax_year_id=TY,
+                          settings=_gateway_settings())
+    await pa.propose_plan(db, workspace_id=WS, client_tax_year_id=TY,
+                          settings=_gateway_settings())
+    assert len(seen) == 2
+    keys = [r.headers["idempotency-key"] for r in seen]
+    assert len(keys[0]) == 32 and len(keys[1]) == 32
+    assert keys[0] != keys[1]
+
+
+async def test_fix3_stream_run_forwards_the_client_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The streaming run (SSE) bills the same chat path, so it must forward the
+    client key to the author step verbatim."""
+    monkeypatch.setattr(ss, "_latest_snapshot", _afake(_snapshot()))
+    monkeypatch.setattr(ss, "get_profile", _afake(None))
+    monkeypatch.setattr(ss, "resolve_bracket_set", _afake(object()))
+    monkeypatch.setattr(
+        ss, "to_engine_config", lambda _bs: SimpleNamespace(standard_deduction_cents=3_220_000)
+    )
+    monkeypatch.setattr(ss, "Form1040Inputs", lambda **_kw: SimpleNamespace(
+        qualified_dividends_cents=0, capital_gain_loss_cents=0,
+        schedule_1_income_cents=0, itemized_deduction_cents=1_000_000,
+        ira_taxable_cents=0,
+        model_copy=lambda update=None: SimpleNamespace(schedule_1_income_cents=0),
+    ))
+    monkeypatch.setattr(ss, "list_entities", _afake([]))
+    monkeypatch.setattr(ss, "business_for_comprehensive", lambda _e: (0, 0, []))
+    monkeypatch.setattr(ss, "ComprehensiveInput", lambda **kw: SimpleNamespace(**kw))
+    monkeypatch.setattr(ss, "calculate_comprehensive", lambda *a, **k: _comp())
+    monkeypatch.setattr(ss, "optimize_roth_conversion", lambda *a, **k: SimpleNamespace(
+        recommended_conversion_cents=0, tax_cost_cents=0,
+        effective_rate_on_conversion=Decimal("0.32"), bracket_ceiling_cents=0,
+        irmaa_warning=None,
+    ))
+    monkeypatch.setattr(ss, "find_opportunities", lambda *a, **k: [])
+    monkeypatch.setattr(ss, "calculate_irmaa", lambda *a, **k: SimpleNamespace(
+        distance_to_next_cliff_cents=None, cliff_cost_annual_cents=0,
+    ))
+    monkeypatch.setattr(ss, "get_state_config", lambda *a, **k: None)
+    monkeypatch.setattr(ss, "goal_aware_findings", lambda **k: [])
+    monkeypatch.setattr(ss, "build_trajectory", _afake({"available": False}))
+    for name in (
+        "ss_config_for", "ctc_config_for", "amt_config_for", "se_config_for",
+        "qbi_config_for", "scorp_config_for", "irmaa_config_for",
+        "charitable_config_for", "corporate_config_for",
+    ):
+        monkeypatch.setattr(ss, name, lambda *_a, **_k: object())
+
+    captured: dict[str, Any] = {}
+
+    async def _spy(*_a: Any, **kw: Any) -> str:
+        captured.update(kw)
+        return "streamed memo"
+
+    monkeypatch.setattr(ss, "_author_memo", _spy)
+    db = _HarnessDb()
+    events = [
+        e async for e in ss.stream_strategist_run(
+            db, workspace_id=WS, tax_year_id=TY, settings=_settings(),
+            idempotency_key=CLIENT_KEY,
+        )
+    ]
+    assert events[-1]["type"] == "done"
+    assert captured.get("idempotency_key") == CLIENT_KEY

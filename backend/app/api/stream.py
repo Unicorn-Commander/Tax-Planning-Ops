@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,6 +32,9 @@ router = APIRouter(prefix="/agents", tags=["stream"])
 @router.post("/clients/tax-years/{tax_year_id}/strategist/stream")
 async def post_strategist_stream(
     tax_year_id: UUID,
+    # TPO-LOSTREPLY-FIX-3: optional client Idempotency-Key, forwarded as the
+    # gateway key so a retried stream request dedupes instead of re-billing.
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
     db: AsyncSession = Depends(get_tenant_db),
     settings: Settings = Depends(get_settings),
@@ -44,7 +47,11 @@ async def post_strategist_stream(
     longer change the status code.
     """
     agen = stream_strategist_run(
-        db, workspace_id=ctx.workspace_id, tax_year_id=tax_year_id, settings=settings
+        db,
+        workspace_id=ctx.workspace_id,
+        tax_year_id=tax_year_id,
+        settings=settings,
+        idempotency_key=idempotency_key,
     )
     try:
         first = await agen.__anext__()

@@ -176,6 +176,7 @@ async def _author_memo(
     trajectory_summary: str | None,
     return_block: str,
     source_documents_block: str = "",
+    idempotency_key: str | None = None,
 ) -> str | None:
     if not llm_enabled(settings) or not findings:
         return None
@@ -218,6 +219,9 @@ async def _author_memo(
     reply = await chat(
         settings, [{"role": "user", "content": prompt}],
         model=settings.LLM_TEXT_MODEL, max_tokens=1400, no_think=True,
+        # TPO-LOSTREPLY-FIX-3: streaming runs forward an optional client
+        # Idempotency-Key so the gateway can dedupe a retried stream request.
+        idempotency_key=idempotency_key,
     )
     return strip_think(reply)
 

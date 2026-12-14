@@ -53,6 +53,7 @@ async def _narrative(
     client_name: str,
     opportunities: list[Opportunity],
     settings: Settings,
+    idempotency_key: str | None = None,
 ) -> str | None:
     if not llm_enabled(settings) or not opportunities:
         return None
@@ -80,6 +81,7 @@ async def _narrative(
         # Narrative only — the engine already did the math, so thinking just
         # burns the token budget (and can truncate before the prose). Off → clean.
         no_think=True,
+        idempotency_key=idempotency_key,
     )
     return strip_think(reply)
 
@@ -91,6 +93,7 @@ async def propose_plan(
     client_tax_year_id: UUID,
     settings: Settings,
     illustrative_amount_cents: int | None = None,
+    idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     tax_year = await db.get(ClientTaxYear, client_tax_year_id)
     if tax_year is None:
@@ -114,7 +117,10 @@ async def propose_plan(
         kwargs["illustrative_amount_cents"] = illustrative_amount_cents
     opportunities = find_opportunities(inputs, config, **kwargs)
 
-    narrative = await _narrative(client_name, opportunities, settings)
+    # TPO-LOSTREPLY-FIX-3: a client-supplied Idempotency-Key (route header) is
+    # passed straight through to the gateway so the client's own retry of this
+    # propose-plan is deduped there instead of billed twice.
+    narrative = await _narrative(client_name, opportunities, settings, idempotency_key)
     total_savings = sum(o.estimated_tax_savings_cents for o in opportunities)
 
     return {

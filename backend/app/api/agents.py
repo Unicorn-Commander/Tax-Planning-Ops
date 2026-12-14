@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import require_scopes
@@ -29,6 +29,10 @@ async def get_scan_book(
 async def post_propose_plan(
     client_tax_year_id: UUID,
     illustrative_amount_cents: int | None = None,
+    # TPO-LOSTREPLY-FIX-3: optional client key, passed through as the gateway
+    # Idempotency-Key so a retried propose-plan is deduped at the gateway
+    # instead of re-billing. Absent keeps today's per-call uuid4 behaviour.
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
     db: AsyncSession = Depends(get_tenant_db),
     settings: Settings = Depends(get_settings),
@@ -43,6 +47,7 @@ async def post_propose_plan(
             client_tax_year_id=client_tax_year_id,
             settings=settings,
             illustrative_amount_cents=illustrative_amount_cents,
+            idempotency_key=idempotency_key,
         )
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

@@ -53,12 +53,19 @@ async def chat(
     max_tokens: int = 1500,
     base_url: str | None = None,
     no_think: bool = False,
+    idempotency_key: str | None = None,
 ) -> str | None:
     """Single chat completion → assistant text, or None on any failure.
 
     `base_url` overrides the default gateway (e.g. for the vision tier on a
     different LiteLLM instance). `messages` content may be a string OR a list of
     OpenAI content parts (text + image_url) for vision calls.
+
+    `idempotency_key` (TPO-LOSTREPLY-FIX-3): a caller-supplied key — e.g. an
+    `Idempotency-Key` header a client sent for a request it may retry — carried
+    straight through as the gateway header so the gateway can dedupe the retry.
+    When absent, one random uuid4 is generated per logical call below, exactly
+    as before.
     """
     gateway = (base_url or settings.LLM_GATEWAY_URL).rstrip("/")
     if not gateway:
@@ -82,8 +89,12 @@ async def chat(
     # key so a gateway that dedupes on Idempotency-Key sees one logical call,
     # not N. The key is a random uuid4 hex (32 chars), NOT derived from the
     # payload: a digest would collide across distinct calls with identical
-    # bodies, silently dropping the second call's billing/response.
-    idempotency_key = uuid.uuid4().hex
+    # bodies, silently dropping the second call's billing/response. A
+    # caller-supplied key (client header, FIX-3) is used verbatim; the
+    # no-payload-derived rule above still holds — the caller sends a random key
+    # per logical request it means to dedupe, never a digest of the body.
+    if not idempotency_key:
+        idempotency_key = uuid.uuid4().hex
     headers["Idempotency-Key"] = idempotency_key
     last_exc: Exception | None = None
     for attempt in range(_MAX_ATTEMPTS):
