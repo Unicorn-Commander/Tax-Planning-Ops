@@ -17,10 +17,14 @@ computation could pay the gateway twice:
   payload_hash over findings+memo); it is now decided BEFORE the authoring,
   because the memo for unchanged inputs is known from the FIX-1 cache.
 * FIX-3: propose-plan and the streaming run billed per request with no client
-  dedupe knob. An optional client ``Idempotency-Key`` header is now passed
-  through as the gateway ``Idempotency-Key``; without a header the client keeps
-  generating one random uuid4 per logical call, before the retry loop (llm.py's
-  comment explains why the key must NOT be derived from the payload).
+  dedupe knob. An optional client ``Idempotency-Key`` header is now accepted;
+  per Kit's round-2 R2 it is validated ([A-Za-z0-9._:-]{1,128}, else 400 with
+  ZERO chat calls) and NEVER sent verbatim: the gateway receives the first 32
+  hex of sha256 over ``tpo:{route}:{workspace}:{tax_year}:{client_key}``, so
+  two workspaces picking the same header can never be handed each other's
+  narrative while one workspace's retry still dedupes. Without a header the
+  client keeps generating one random uuid4 per logical call, before the retry
+  loop (llm.py's comment explains why the key must NOT be payload-derived).
 
 All tests run without a network and without Postgres: the LLM ``chat`` is
 stubbed and call-counted; the engine collaborators are stubbed at the service
@@ -30,6 +34,7 @@ All people, hosts and amounts are fictional.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from decimal import Decimal
 from types import SimpleNamespace
@@ -410,26 +415,110 @@ async def test_fix3_chat_uses_the_caller_supplied_key(
     assert seen[0].headers["idempotency-key"] == CLIENT_KEY
 
 
-async def test_fix3_two_propose_plan_calls_same_client_key_same_gateway_key(
+async def test_fix3_two_propose_plan_calls_same_workspace_key_same_gateway_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Two propose-plan requests bearing the same client Idempotency-Key: the
-    gateway sees the SAME Idempotency-Key on both calls, so its own dedupe
-    covers a client retrying a lost reply."""
+    """R2: the route hands the service the NAMESPACED key (never the raw
+    header). Two propose-plan requests from ONE workspace with the same client
+    Idempotency-Key: the gateway sees the SAME namespaced key on both calls
+    (32 hex, not the raw header), so its own dedupe covers the retry."""
     _patch_propose_context(monkeypatch)
     seen = _install_gateway(monkeypatch)
     db = _HarnessDb()
+    gateway_key = llm_mod.namespaced_idempotency_key("propose_plan", WS, TY, CLIENT_KEY)
+    assert gateway_key != CLIENT_KEY and len(gateway_key) == 32
     await pa.propose_plan(
         db, workspace_id=WS, client_tax_year_id=TY,
-        settings=_gateway_settings(), idempotency_key=CLIENT_KEY,
+        settings=_gateway_settings(), idempotency_key=gateway_key,
     )
     await pa.propose_plan(
         db, workspace_id=WS, client_tax_year_id=TY,
-        settings=_gateway_settings(), idempotency_key=CLIENT_KEY,
+        settings=_gateway_settings(), idempotency_key=gateway_key,
     )
     assert len(seen) == 2
     keys = [r.headers["idempotency-key"] for r in seen]
-    assert keys == [CLIENT_KEY, CLIENT_KEY]
+    assert keys == [gateway_key, gateway_key]
+
+
+def _route_ctx(workspace_id: Any) -> SimpleNamespace:
+    return SimpleNamespace(workspace_id=workspace_id)
+
+
+async def test_fix3_same_client_key_two_workspaces_two_gateway_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2: all TPO workspaces share ONE gateway key, so two workspaces sending
+    the SAME client header must NOT be able to collide at the gateway: the
+    route namespaces per workspace (and the same workspace + key stays
+    identical so a retry still dedupes)."""
+    from app.api import agents as agents_api
+
+    captured: list[str | None] = []
+
+    async def fake_propose_plan(_db: Any, **kw: Any) -> dict[str, object]:
+        captured.append(kw.get("idempotency_key"))
+        return {}
+
+    monkeypatch.setattr(agents_api, "propose_plan", fake_propose_plan)
+    ws_a, ws_b = uuid4(), uuid4()
+    await agents_api.post_propose_plan(
+        TY, None, CLIENT_KEY, _route_ctx(ws_a), None, _gateway_settings()
+    )
+    await agents_api.post_propose_plan(
+        TY, None, CLIENT_KEY, _route_ctx(ws_b), None, _gateway_settings()
+    )
+    await agents_api.post_propose_plan(
+        TY, None, CLIENT_KEY, _route_ctx(ws_a), None, _gateway_settings()
+    )
+    key_a1, key_b, key_a2 = captured
+    assert key_a1 is not None and key_b is not None
+    assert key_a1 != key_b, "two workspaces sent the same gateway key"
+    assert key_a1 == key_a2, "same workspace + same client key must be stable"
+    for key in (key_a1, key_b):
+        assert key is not None and len(key) == 32 and key != CLIENT_KEY
+        assert CLIENT_KEY not in str(key)
+    # Exact R2 shape: first 32 hex of sha256 over
+    # tpo:{route}:{workspace}:{tax_year}:{client_key}.
+    expected = hashlib.sha256(
+        f"tpo:propose_plan:{ws_a}:{TY}:{CLIENT_KEY}".encode()
+    ).hexdigest()[:32]
+    assert key_a1 == expected
+
+
+@pytest.mark.parametrize("bad_key", ["has space", "semi;colon", "", "x" * 129, "unicode-\u00e9"])
+async def test_fix3_bad_client_key_is_400_with_zero_chat_calls(
+    monkeypatch: pytest.MonkeyPatch, bad_key: str
+) -> None:
+    """R2: a header outside [A-Za-z0-9._:-]{1,128} is a 400 with a plain
+    message, answered BEFORE anything bills (no service call, no gateway)."""
+    from fastapi import HTTPException
+
+    from app.api import agents as agents_api
+    from app.api import stream as stream_api
+
+    calls: list[str] = []
+
+    async def never_propose(_db: Any, **_kw: Any) -> dict[str, object]:
+        calls.append("propose")
+        return {}
+
+    def never_stream(_db: Any, **_kw: Any) -> Any:
+        calls.append("stream")
+        raise AssertionError("stream generator built for a rejected key")
+
+    monkeypatch.setattr(agents_api, "propose_plan", never_propose)
+    monkeypatch.setattr(stream_api, "stream_strategist_run", never_stream)
+    with pytest.raises(HTTPException) as exc_info:
+        await agents_api.post_propose_plan(
+            TY, None, bad_key, _route_ctx(WS), None, _gateway_settings()
+        )
+    assert exc_info.value.status_code == 400
+    with pytest.raises(HTTPException) as exc_info:
+        await stream_api.post_strategist_stream(
+            TY, bad_key, _route_ctx(WS), None, _gateway_settings()
+        )
+    assert exc_info.value.status_code == 400
+    assert calls == []
 
 
 async def test_fix3_without_header_behaviour_unchanged(

@@ -8,6 +8,7 @@ None when unconfigured so every caller can fall back gracefully.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -44,6 +45,37 @@ def llm_enabled(settings: Settings) -> bool:
     return bool(settings.LLM_GATEWAY_URL)
 
 
+# TPO-LOSTREPLY-FIX-3 (R2): client-supplied Idempotency-Key handling.
+# Every TPO workspace shares ONE gateway key, so the raw client header must
+# NEVER go to the gateway verbatim: two workspaces (or two tax years) that
+# happen to send the same header value would be handed each other's cached
+# narrative. Routes validate the header and namespace it per
+# (route, workspace, tax year) before any LLM call.
+_CLIENT_KEY_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+
+CLIENT_KEY_ERROR = (
+    "Idempotency-Key must be 1-128 characters of A-Z a-z 0-9 . _ : -"
+)
+
+
+def client_idempotency_key_is_valid(value: str) -> bool:
+    """Strict fullmatch: 1-128 chars, only [A-Za-z0-9._:-]. Anything else is
+    a 400 BEFORE the LLM call (0 billed attempts)."""
+    return bool(_CLIENT_KEY_RE.fullmatch(value))
+
+
+def namespaced_idempotency_key(
+    route_name: str, workspace_id: object, tax_year_id: object, client_key: str
+) -> str:
+    """The gateway Idempotency-Key for one client key: first 32 hex of sha256
+    over ``tpo:{route_name}:{workspace_id}:{tax_year_id}:{client_key}``.
+    Stable for the same (route, workspace, tax year, key) — so a retry dedupes
+    — and different across workspaces/tax years even when clients pick the
+    same header value. The raw header never reaches the gateway."""
+    seed = f"tpo:{route_name}:{workspace_id}:{tax_year_id}:{client_key}"
+    return hashlib.sha256(seed.encode()).hexdigest()[:32]
+
+
 async def chat(
     settings: Settings,
     messages: list[dict[str, Any]],
@@ -61,11 +93,12 @@ async def chat(
     different LiteLLM instance). `messages` content may be a string OR a list of
     OpenAI content parts (text + image_url) for vision calls.
 
-    `idempotency_key` (TPO-LOSTREPLY-FIX-3): a caller-supplied key — e.g. an
-    `Idempotency-Key` header a client sent for a request it may retry — carried
-    straight through as the gateway header so the gateway can dedupe the retry.
-    When absent, one random uuid4 is generated per logical call below, exactly
-    as before.
+    `idempotency_key` (TPO-LOSTREPLY-FIX-3): a caller-supplied key carried
+    through as the gateway header so the gateway can dedupe a retried request.
+    Callers that take the key from an untrusted client MUST pass the output of
+    `namespaced_idempotency_key` (validated + workspace/tax-year scoped), not
+    the raw header. When absent, one random uuid4 is generated per logical
+    call below, exactly as before.
     """
     gateway = (base_url or settings.LLM_GATEWAY_URL).rstrip("/")
     if not gateway:
@@ -90,9 +123,11 @@ async def chat(
     # not N. The key is a random uuid4 hex (32 chars), NOT derived from the
     # payload: a digest would collide across distinct calls with identical
     # bodies, silently dropping the second call's billing/response. A
-    # caller-supplied key (client header, FIX-3) is used verbatim; the
-    # no-payload-derived rule above still holds — the caller sends a random key
-    # per logical request it means to dedupe, never a digest of the body.
+    # caller-supplied key (client header, FIX-3) is used as given — the route
+    # hands over the workspace-namespaced digest of it, never the raw header;
+    # the no-payload-derived rule above still holds — the client sends a
+    # random key per logical request it means to dedupe, never a digest of
+    # the body.
     if not idempotency_key:
         idempotency_key = uuid.uuid4().hex
     headers["Idempotency-Key"] = idempotency_key
