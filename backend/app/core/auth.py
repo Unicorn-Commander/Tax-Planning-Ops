@@ -199,13 +199,19 @@ def _person_keys(claims: dict[str, Any]) -> tuple[str, ...]:
 
 async def _touch_pat_last_used(pat_id: UUID) -> None:
     """Best-effort last_used_at bump in its own committed session. Fire-and-
-    forget: any failure is swallowed so auth is never blocked on telemetry."""
+    forget: a failure (including the commit of the bump) is logged with the
+    pat id prefix and the exception class only, then swallowed, so auth is
+    never blocked on telemetry (TPO-TX-P3-1)."""
     try:
         async with async_session_maker() as session:
             await touch_last_used(session, pat_id)
             await session.commit()
-    except Exception:  # noqa: S110  # pragma: no cover - never block auth on telemetry
-        pass
+    except Exception as exc:
+        logger.warning(
+            "pat last_used_at bump failed: pat_id=%s error=%s",
+            str(pat_id)[:8],
+            type(exc).__name__,
+        )
 
 
 class JWTAuthMiddleware(BaseHTTPMiddleware):
