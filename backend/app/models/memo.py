@@ -48,6 +48,37 @@ class StrategistRun(IdMixin, WorkspaceScopedMixin, TimestampMixin, Base):
     actor_uc_uid: Mapped[str] = mapped_column(String(255), nullable=False)
 
 
+class StrategistMemoCache(IdMixin, WorkspaceScopedMixin, TimestampMixin, Base):
+    """TPO-LOSTREPLY-FIX-1: the LLM-authored strategist memo, cached per
+    (workspace, tax year) under a digest of the engine-computed findings it
+    narrates (the LLM prompt inputs — NOT the reply). A GET of the strategist
+    surface recomputes the (free, deterministic) engine findings and serves the
+    cached memo when the digest matches, so page loads, refreshes and retried
+    requests never re-bill the gateway. A new digest (inputs changed) is a
+    genuinely new computation and regenerates. Kept separate from
+    ``strategist_run``: a GET must not mint immutable run rows (those feed the
+    memo redline), and the run's ``payload_hash`` covers findings+memo while
+    this cache keys on the inputs alone."""
+
+    __tablename__ = "strategist_memo_cache"
+    __table_args__ = (
+        Index("ix_strategist_memo_cache_workspace_id", "workspace_id"),
+        Index(
+            "ix_strategist_memo_cache_lookup",
+            "workspace_id",
+            "client_tax_year_id",
+            "inputs_digest",
+        ),
+    )
+
+    client_tax_year_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("client_tax_year.id", ondelete="CASCADE"), nullable=False
+    )
+    # sha256 over the canonical JSON of the engine findings the memo narrates.
+    inputs_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    memo_text: Mapped[str] = mapped_column(Text, nullable=False)
+
+
 class Memo(IdMixin, WorkspaceScopedMixin, TimestampMixin, Base):
     """A versioned advisor memo for a tax year. Each row is one version. A draft
     starts from a strategist run's ``memo_text``; the advisor edits ``body_md``;

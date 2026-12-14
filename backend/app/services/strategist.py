@@ -11,7 +11,9 @@ findings if the LLM is unavailable.
 
 from __future__ import annotations
 
-from typing import Any
+import hashlib
+import json
+from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import select
@@ -26,6 +28,7 @@ from app.engines.optimizers import optimize_roth_conversion, optimize_scorp_sala
 from app.engines.state_tax import StateTaxInput, calculate_state_tax
 from app.integrations.llm import chat, llm_enabled, strip_think
 from app.models.client import Client
+from app.models.memo import StrategistMemoCache
 from app.models.tax_year import ClientTaxYear, TaxSituationSnapshot
 from app.schemas.profile import PROFILE_NOTES_MAX_CHARS
 from app.services.entities import (
@@ -295,9 +298,51 @@ def _return_block(comp: Any, agg_corporate_tax_cents: int, state_tax_cents: int 
     return " ".join(parts)
 
 
-async def generate_strategist_memo(
-    db: AsyncSession, *, workspace_id: UUID, tax_year_id: UUID, settings: Any
+def compute_inputs_digest(findings: list[dict[str, Any]]) -> str:
+    """TPO-LOSTREPLY-FIX-1: sha256 over the canonical JSON of the engine-computed
+    findings — the inputs the LLM prompt narrates, NOT the reply. Same
+    canonicalization as ``memo.compute_payload_hash`` / the audit chain, so it is
+    stable across reads (JSONB key order included) and only moves when the
+    computed inputs actually change."""
+    canonical = json.dumps(
+        {"findings": findings},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+async def lookup_cached_memo(
+    db: AsyncSession, *, workspace_id: UUID, tax_year_id: UUID, inputs_digest: str
+) -> str | None:
+    """The newest cached memo for exactly these inputs, or None. RLS already
+    scopes the read to the bound workspace; the explicit filter keeps the
+    query honest outside a bound session."""
+    row: StrategistMemoCache | None = await db.scalar(
+        select(StrategistMemoCache)
+        .where(
+            StrategistMemoCache.workspace_id == workspace_id,
+            StrategistMemoCache.client_tax_year_id == tax_year_id,
+            StrategistMemoCache.inputs_digest == inputs_digest,
+        )
+        .order_by(StrategistMemoCache.created_at.desc(), StrategistMemoCache.id.desc())
+    )
+    return row.memo_text if row is not None else None
+
+
+async def _engine_state(
+    db: AsyncSession, *, workspace_id: UUID, tax_year_id: UUID
 ) -> dict[str, Any]:
+    """TPO-LOSTREPLY-FIX-2: the deterministic, NON-billed phase of the strategist —
+    every engine computation and context assembly up to the final ranked
+    findings and the prompt blocks the LLM reads. Split out of
+    ``generate_strategist_memo`` so the POST replay guard
+    (``memo.persist_strategist_run``) can decide BEFORE any gateway call whether
+    this request re-bills. ``workspace_id`` is not read here (the bound session's
+    RLS scopes every query); it is kept so callers pass the same fence they use
+    everywhere else."""
+    del workspace_id  # RLS-bound; every read below is already workspace-scoped.
     tax_year = await db.get(ClientTaxYear, tax_year_id)
     if tax_year is None:
         raise LookupError("client tax year not found")
@@ -487,17 +532,81 @@ async def generate_strategist_memo(
     )
     objectives_block = _objectives_block(profile)
     return_block = _return_block(comp, corp_tax, state_for_block)
-    memo = await _author_memo(
-        client_name, situation, findings, settings,
-        objectives_block=objectives_block,
-        trajectory_summary=trajectory.get("summary") if trajectory.get("available") else None,
-        return_block=return_block,
-        source_documents_block=_source_documents_block(tax_year),
-    )
 
     return {
-        "client_tax_year_id": str(tax_year_id),
+        "tax_year": tax_year,
         "client_name": client_name,
+        "profile": profile,
+        "comp": comp,
+        "marginal": marginal,
+        "findings": findings,
+        "trajectory": trajectory,
+        "situation": situation,
+        "objectives_block": objectives_block,
+        "return_block": return_block,
+        "source_documents_block": _source_documents_block(tax_year),
+    }
+
+
+async def engine_findings(
+    db: AsyncSession, *, workspace_id: UUID, tax_year_id: UUID
+) -> list[dict[str, Any]]:
+    """The ranked engine-computed findings for this tax year, no LLM involved.
+    TPO-LOSTREPLY-FIX-2 exposes this so the POST replay guard can compute the
+    inputs digest and decide BEFORE any gateway call."""
+    state = await _engine_state(db, workspace_id=workspace_id, tax_year_id=tax_year_id)
+    return cast(list[dict[str, Any]], state["findings"])
+
+
+async def generate_strategist_memo(
+    db: AsyncSession, *, workspace_id: UUID, tax_year_id: UUID, settings: Any
+) -> dict[str, Any]:
+    """AI tax-strategist: deterministic engine findings + an LLM-authored memo.
+
+    TPO-LOSTREPLY-FIX-1: only the authoring bills, so it is gated on a digest of
+    the engine findings the memo narrates. When a memo already exists for this
+    exact digest it is served from the cache instead of re-billing the gateway
+    (page loads, refreshes, proxy retries and lost-reply client retries stop
+    reaching the LLM). A new digest means the inputs genuinely changed, so the
+    memo is generated (and stored). The response shape is byte-compatible with
+    the pre-cache service: the only change is WHERE the memo text comes from."""
+    state = await _engine_state(db, workspace_id=workspace_id, tax_year_id=tax_year_id)
+    findings = cast(list[dict[str, Any]], state["findings"])
+    trajectory = cast(dict[str, Any], state["trajectory"])
+    objectives_block = cast(str, state["objectives_block"])
+
+    inputs_digest = compute_inputs_digest(findings)
+    memo = await lookup_cached_memo(
+        db, workspace_id=workspace_id, tax_year_id=tax_year_id, inputs_digest=inputs_digest
+    )
+    if memo is None:
+        memo = await _author_memo(
+            cast(str, state["client_name"]),
+            cast(str, state["situation"]),
+            findings,
+            settings,
+            objectives_block=objectives_block,
+            trajectory_summary=trajectory.get("summary") if trajectory.get("available") else None,
+            return_block=cast(str, state["return_block"]),
+            source_documents_block=cast(str, state["source_documents_block"]),
+        )
+        if memo is not None:
+            db.add(
+                StrategistMemoCache(
+                    workspace_id=workspace_id,
+                    client_tax_year_id=tax_year_id,
+                    inputs_digest=inputs_digest,
+                    memo_text=memo,
+                )
+            )
+            await db.flush()
+
+    tax_year = cast(ClientTaxYear, state["tax_year"])
+    comp = state["comp"]
+    marginal = state["marginal"]
+    return {
+        "client_tax_year_id": str(tax_year_id),
+        "client_name": state["client_name"],
         "tax_year": tax_year.tax_year,
         "current_total_tax_cents": comp.total_tax_cents,
         "marginal_rate": str(marginal),
@@ -507,7 +616,7 @@ async def generate_strategist_memo(
         ),
         "memo": memo,
         "memo_available": memo is not None,
-        "has_profile": profile is not None,
+        "has_profile": state["profile"] is not None,
         "objectives_summary": objectives_block or None,
         "trajectory": trajectory,
         "disclaimer": _DISCLAIMER,

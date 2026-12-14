@@ -1,0 +1,257 @@
+"""TPO-LOSTREPLY-FIX-1/2/3: a retried or repeated request must not re-bill the LLM.
+
+Kit's sweep (4e832d25 TPO-LOSTREPLY-SWEEP-1) found three places where the same
+computation could pay the gateway twice:
+
+* FIX-1: the strategist GET ran ``generate_strategist_memo`` (LLM ``chat``) on
+  EVERY request and each call minted a fresh gateway Idempotency-Key, so a page
+  load, refresh, proxy retry or a client retrying a lost reply re-billed. The
+  authored memo is now cached per (workspace, tax_year) under a digest of the
+  engine-computed findings it narrates; a GET whose digest matches an existing
+  memo is served from the cache (0 gateway calls).
+* FIX-2: the POST /strategist/run replay guard (TPO-F92-CONFIRM) ran AFTER the
+  LLM call. The guard's rule is unchanged (same run identity: latest snapshot +
+  payload_hash over findings+memo); it is now decided BEFORE the authoring,
+  because the memo for unchanged inputs is known from the FIX-1 cache.
+* FIX-3: propose-plan and the streaming run billed per request with no client
+  dedupe knob. An optional client ``Idempotency-Key`` header is now passed
+  through as the gateway ``Idempotency-Key``; without a header the client keeps
+  generating one random uuid4 per logical call, before the retry loop (llm.py's
+  comment explains why the key must NOT be derived from the payload).
+
+All tests run without a network and without Postgres: the LLM ``chat`` is
+stubbed and call-counted; the engine collaborators are stubbed at the service
+boundary (same pattern as tests/test_strategist_stream.py); the gateway layer
+uses httpx.MockTransport (same pattern as tests/test_llm_idempotency_key.py).
+All people, hosts and amounts are fictional.
+"""
+from __future__ import annotations
+
+import json
+from decimal import Decimal
+from types import SimpleNamespace
+from typing import Any
+from uuid import uuid4
+
+import pytest
+
+from app.services import strategist as strat
+
+WS = uuid4()
+TY = uuid4()
+CLIENT_ID = uuid4()
+SNAPSHOT_ID = uuid4()
+
+MODEL_HOST = "llm-gateway.example.com"
+
+
+def _settings() -> SimpleNamespace:
+    return SimpleNamespace(
+        LLM_GATEWAY_URL=f"https://{MODEL_HOST}", LLM_TEXT_MODEL="fictional-model"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Shared DB-less harness for the strategist service (engine stubs at the
+# service boundary; the LLM `chat` is counted, never reached).
+# --------------------------------------------------------------------------- #
+def _tax_year() -> SimpleNamespace:
+    return SimpleNamespace(
+        id=TY, client_id=CLIENT_ID, tax_year=2026, filing_status="mfj",
+        source_documents=None,
+    )
+
+
+def _client() -> SimpleNamespace:
+    return SimpleNamespace(display_name="Jordan Alvarez", primary_state="CA")
+
+
+def _snapshot() -> SimpleNamespace:
+    return SimpleNamespace(
+        id=SNAPSHOT_ID, inputs={}, agi_cents=38_000_000,
+        taxable_income_cents=35_000_000, total_tax_cents=5_000_000,
+    )
+
+
+def _comp() -> SimpleNamespace:
+    return SimpleNamespace(
+        total_tax_cents=5_000_000,
+        federal=SimpleNamespace(
+            agi_cents=38_000_000, taxable_income_cents=35_000_000,
+            marginal_rate=Decimal("0.32"),
+        ),
+        se_tax_cents=0, qbi=None, amt=None, amt_cents=0,
+    )
+
+
+def _afake(value: Any):  # type: ignore[no-untyped-def]
+    async def _f(*_a: Any, **_k: Any) -> Any:
+        return value
+
+    return _f
+
+
+class _HarnessDb:
+    """Answers exactly what the strategist service and the memo service read:
+    ``get`` for the tax year / client, ``scalar`` for the memo cache (digest
+    match), the latest StrategistRun and the latest snapshot id. The cache and
+    run tables are plain in-memory lists (no import of the new model: the file
+    must also run RED on main)."""
+
+    def __init__(self) -> None:
+        self.cache: list[Any] = []
+        self.runs: list[Any] = []
+        self.added: list[Any] = []
+
+    def add(self, obj: Any) -> None:
+        self.added.append(obj)
+        cls = type(obj).__name__
+        if cls == "StrategistMemoCache":
+            self.cache.append(obj)
+        elif cls == "StrategistRun":
+            if getattr(obj, "id", None) is None:
+                obj.id = uuid4()
+            self.runs.append(obj)
+
+    async def flush(self) -> None:
+        return None
+
+    async def get(self, model: Any, _pk: Any) -> Any:
+        name = getattr(model, "__name__", "")
+        if name == "ClientTaxYear":
+            return _tax_year()
+        if name == "Client":
+            return _client()
+        return None
+
+    async def scalar(self, stmt: Any, *_a: Any, **_k: Any) -> Any:
+        name = getattr(stmt.column_descriptions[0]["entity"], "__name__", "")
+        if name == "StrategistMemoCache":
+            digest = _digest_filter_value(stmt)
+            hits = [r for r in self.cache if r.inputs_digest == digest]
+            return hits[-1] if hits else None
+        if name == "StrategistRun":
+            return self.runs[-1] if self.runs else None
+        if name == "TaxSituationSnapshot":
+            return SNAPSHOT_ID
+        return None
+
+
+def _digest_filter_value(stmt: Any) -> str | None:
+    """Pull the bound value of the ``inputs_digest = <param>`` predicate out of
+    a compiled select (the fake db is not SQLAlchemy, so it inspects the
+    statement instead of executing it)."""
+    crit = stmt.whereclause
+    if crit is None:
+        return None
+    for child in crit.get_children():
+        left = getattr(child, "left", None)
+        if getattr(left, "name", None) == "inputs_digest":
+            return getattr(child.right, "value", None)
+    return None
+
+
+@pytest.fixture()
+def chat_calls(monkeypatch: pytest.MonkeyPatch) -> list[list[dict[str, Any]]]:
+    """Stub every engine/LLM collaborator ``_engine_state`` /
+    ``generate_strategist_memo`` touches; return the LLM call log."""
+    monkeypatch.setattr(strat, "_latest_snapshot", _afake(_snapshot()))
+    monkeypatch.setattr(strat, "get_profile", _afake(None))
+    monkeypatch.setattr(strat, "resolve_bracket_set", _afake(object()))
+    monkeypatch.setattr(
+        strat, "to_engine_config",
+        lambda _bs: SimpleNamespace(standard_deduction_cents=3_220_000),
+    )
+    monkeypatch.setattr(strat, "Form1040Inputs", lambda **_kw: SimpleNamespace(
+        qualified_dividends_cents=0, capital_gain_loss_cents=0,
+        schedule_1_income_cents=0, itemized_deduction_cents=1_000_000,
+        ira_taxable_cents=0,
+        model_copy=lambda update=None: SimpleNamespace(schedule_1_income_cents=0),
+    ))
+    monkeypatch.setattr(strat, "list_entities", _afake([]))
+    monkeypatch.setattr(strat, "business_for_comprehensive", lambda _e: (0, 0, []))
+    monkeypatch.setattr(strat, "aggregate_for_comprehensive", lambda *a, **k: SimpleNamespace(
+        corporate_tax_cents=0, state_corporate_tax_cents=0,
+    ))
+    monkeypatch.setattr(strat, "ComprehensiveInput", lambda **kw: SimpleNamespace(**kw))
+    monkeypatch.setattr(strat, "calculate_comprehensive", lambda *a, **k: _comp())
+    monkeypatch.setattr(strat, "optimize_roth_conversion", lambda *a, **k: SimpleNamespace(
+        recommended_conversion_cents=1_500_000, tax_cost_cents=480_000,
+        effective_rate_on_conversion=Decimal("0.32"), bracket_ceiling_cents=39_000_000,
+        irmaa_warning=None,
+    ))
+    monkeypatch.setattr(strat, "find_opportunities", lambda *a, **k: [])
+    monkeypatch.setattr(strat, "calculate_irmaa", lambda *a, **k: SimpleNamespace(
+        distance_to_next_cliff_cents=None, cliff_cost_annual_cents=0,
+    ))
+    monkeypatch.setattr(strat, "get_state_config", lambda *a, **k: None)
+    monkeypatch.setattr(strat, "goal_aware_findings", lambda **k: [])
+    monkeypatch.setattr(strat, "build_trajectory", _afake({"available": False}))
+    for name in (
+        "ss_config_for", "ctc_config_for", "amt_config_for", "se_config_for",
+        "qbi_config_for", "scorp_config_for", "irmaa_config_for",
+        "charitable_config_for", "corporate_config_for",
+    ):
+        monkeypatch.setattr(strat, name, lambda *_a, **_k: object())
+
+    calls: list[list[dict[str, Any]]] = []
+
+    async def _chat(_settings: Any, messages: list[dict[str, Any]], **_kw: Any) -> str:
+        calls.append(messages)
+        return f"MODEL MEMO v{len(calls)}"
+
+    monkeypatch.setattr(strat, "chat", _chat)
+    return calls
+
+
+# --------------------------------------------------------------------------- #
+# FIX-1: the GET path (generate_strategist_memo) must not re-bill unchanged
+# inputs, and must re-bill when the inputs change.
+# --------------------------------------------------------------------------- #
+async def test_fix1_second_get_with_unchanged_inputs_bills_once(
+    chat_calls: list[list[dict[str, Any]]],
+) -> None:
+    """Two strategist GETs with unchanged engine inputs: exactly ONE chat call,
+    and the second response is byte-identical to the first (the cached memo is
+    served, the response shape is unchanged)."""
+    db = _HarnessDb()
+    first = await strat.generate_strategist_memo(
+        db, workspace_id=WS, tax_year_id=TY, settings=_settings()
+    )
+    second = await strat.generate_strategist_memo(
+        db, workspace_id=WS, tax_year_id=TY, settings=_settings()
+    )
+    assert len(chat_calls) == 1, (
+        f"unchanged inputs re-billed the LLM ({len(chat_calls)} chat calls)"
+    )
+    assert first["memo"] == "MODEL MEMO v1"
+    assert second["memo"] == "MODEL MEMO v1"
+    assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
+
+
+async def test_fix1_changed_inputs_bill_a_fresh_memo(
+    chat_calls: list[list[dict[str, Any]]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GET -> GET (1 call); then an engine input changes (a new opportunity with
+    a different figure): the next GET has a new findings digest and must pay
+    the gateway once more (2 calls total)."""
+    db = _HarnessDb()
+    await strat.generate_strategist_memo(
+        db, workspace_id=WS, tax_year_id=TY, settings=_settings()
+    )
+    await strat.generate_strategist_memo(
+        db, workspace_id=WS, tax_year_id=TY, settings=_settings()
+    )
+    assert len(chat_calls) == 1
+
+    monkeypatch.setattr(strat, "find_opportunities", lambda *a, **k: [SimpleNamespace(
+        name="Max the 401(k)", category="retirement", illustrative_amount_cents=2_300_000,
+        estimated_tax_savings_cents=736_000, marginal_rate_used=Decimal("0.32"),
+        citation="IRC §402(g)", eligibility_note="Subject to plan limits.",
+    )])
+    third = await strat.generate_strategist_memo(
+        db, workspace_id=WS, tax_year_id=TY, settings=_settings()
+    )
+    assert len(chat_calls) == 2, "changed inputs must regenerate the memo"
+    assert third["memo"] == "MODEL MEMO v2"
+    assert third["memo_available"] is True
