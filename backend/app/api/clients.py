@@ -109,7 +109,8 @@ async def link_accounting_ops(
     own bearer, whether they can see that AO workspace. A workspace the caller
     cannot see is refused (403) and nothing is stored — otherwise TPO's service
     token (which AO floors to viewer on any workspace) would read that other
-    tenant's books through this link (confused deputy)."""
+    tenant's books through this link (confused deputy). An Accounting-Ops
+    outage (no answer) is a retryable 503, never that 403 (TPO-ERRMASK-FIX-1b)."""
     try:
         return await set_accounting_ops_link(
             db,
@@ -126,6 +127,10 @@ async def link_accounting_ops(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except AccountingOpsUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
 
 
 @router.get("/tax-years/{tax_year_id}/tax-documents")

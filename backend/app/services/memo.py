@@ -27,7 +27,11 @@ from app.models.client import Client
 from app.models.memo import Memo, StrategistRun
 from app.models.tax_year import ClientTaxYear, TaxSituationSnapshot
 from app.services.audit import append_audit_event
-from app.services.strategist import generate_strategist_memo
+from app.services.strategist import (
+    engine_prompt_inputs,
+    generate_strategist_memo,
+    lookup_cached_memo,
+)
 
 
 def compute_payload_hash(findings: list[dict[str, Any]], memo: str | None) -> str:
@@ -68,6 +72,55 @@ async def _latest_snapshot_id(db: AsyncSession, tax_year_id: UUID) -> UUID | Non
     return snapshot_id
 
 
+async def _replay_before_llm(
+    db: AsyncSession, *, workspace_id: UUID, tax_year_id: UUID, settings: Any
+) -> StrategistRun | None:
+    """TPO-LOSTREPLY-FIX-2: the TPO-F92-CONFIRM replay guard, decided BEFORE any
+    LLM call. The rule is exactly the guard's today — a run already persisted
+    against the latest snapshot whose ``payload_hash`` equals the hash of
+    (engine findings, authored memo) is a replay of that computation — only its
+    position moves: with the FIX-1 memo cache (digest over model + the full
+    authoring prompt, R1) the memo for the current inputs digest is already
+    known without the gateway, so the hash equality the guard
+    tests is decidable before authoring. A double-click or a client retrying a
+    lost reply therefore bills ZERO extra calls. When the cache holds no memo
+    for these inputs (first run, or a run persisted before the cache existed)
+    the answer is unknowable pre-LLM and this returns None; the identical guard
+    after generation stays as the final row-level check."""
+    try:
+        findings, inputs_digest = await engine_prompt_inputs(
+            db, workspace_id=workspace_id, tax_year_id=tax_year_id, settings=settings
+        )
+    except LookupError:
+        return None  # generate_strategist_memo raises the same 404 next
+    cached_memo = await lookup_cached_memo(
+        db,
+        workspace_id=workspace_id,
+        tax_year_id=tax_year_id,
+        inputs_digest=inputs_digest,
+    )
+    if cached_memo is None:
+        return None
+    latest_snapshot_id = await _latest_snapshot_id(db, tax_year_id)
+    if latest_snapshot_id is None:
+        return None
+    previous_run = await db.scalar(
+        select(StrategistRun)
+        .where(
+            StrategistRun.workspace_id == workspace_id,
+            StrategistRun.client_tax_year_id == tax_year_id,
+            StrategistRun.snapshot_id == latest_snapshot_id,
+        )
+        .order_by(StrategistRun.created_at.desc(), StrategistRun.id.desc())
+    )
+    if (
+        previous_run is not None
+        and previous_run.payload_hash == compute_payload_hash(findings, cached_memo)
+    ):
+        return previous_run
+    return None
+
+
 async def persist_strategist_run(
     db: AsyncSession,
     *,
@@ -85,6 +138,15 @@ async def persist_strategist_run(
       * latest memo is a draft -> leave its body untouched (the advisor may be
                                   mid-edit) but re-point it at this newer run.
     """
+    # TPO-LOSTREPLY-FIX-2: decide the replay BEFORE the LLM call (same rule as
+    # the guard below) so a double-click / retried request never reaches the
+    # gateway. Returns the previous run unchanged, minting no new row or draft.
+    replay = await _replay_before_llm(
+        db, workspace_id=workspace_id, tax_year_id=tax_year_id, settings=settings
+    )
+    if replay is not None:
+        return replay
+
     result = await generate_strategist_memo(
         db, workspace_id=workspace_id, tax_year_id=tax_year_id, settings=settings
     )

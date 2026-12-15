@@ -199,13 +199,19 @@ def _person_keys(claims: dict[str, Any]) -> tuple[str, ...]:
 
 async def _touch_pat_last_used(pat_id: UUID) -> None:
     """Best-effort last_used_at bump in its own committed session. Fire-and-
-    forget: any failure is swallowed so auth is never blocked on telemetry."""
+    forget: a failure (including the commit of the bump) is logged with the
+    pat id prefix and the exception class only, then swallowed, so auth is
+    never blocked on telemetry (TPO-TX-P3-1)."""
     try:
         async with async_session_maker() as session:
             await touch_last_used(session, pat_id)
             await session.commit()
-    except Exception:  # noqa: S110  # pragma: no cover - never block auth on telemetry
-        pass
+    except Exception as exc:
+        logger.warning(
+            "pat last_used_at bump failed: pat_id=%s error=%s",
+            str(pat_id)[:8],
+            type(exc).__name__,
+        )
 
 
 class JWTAuthMiddleware(BaseHTTPMiddleware):
@@ -345,16 +351,24 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         # Stamp which door this request came through (GUI / Console / MCP / API)
         # so audit events carry it as provenance and door-usage stats can count it.
-        # Server-side callers (the MCP server) set X-UC-Door explicitly; a browser
-        # request is recognised as the GUI by its Origin matching our frontend —
-        # no custom cross-origin header (and so no CORS-preflight change) needed.
-        door = request.headers.get(DOOR_HEADER)
-        if not door:
-            raw = request.headers.get("origin") or request.headers.get("referer") or ""
+        # TPO-CONFIG-F6: the client's X-UC-Door header is audit text only; it
+        # must not relabel a request the server can classify on its own. A
+        # browser from our frontend origin is the GUI (no custom cross-origin
+        # header, and so no CORS-preflight change, needed), the MCP path is
+        # the MCP door, whatever the caller claims. Only a request with no
+        # browser signal at all (a server-side caller: the MCP doors'
+        # loopback) takes the header as its audit label.
+        raw = request.headers.get("origin") or request.headers.get("referer") or ""
+        door: str | None = None
+        if raw:
             origin = raw.rstrip("/")
             allowed = [o.rstrip("/") for o in self.settings.CORS_ORIGINS]
             if origin and any(origin.startswith(o) for o in allowed):
                 door = "gui"
+        elif is_mcp_path(request.url.path):
+            door = "mcp"
+        else:
+            door = request.headers.get(DOOR_HEADER)
         current_door.set(normalize_door(door))
         if request.method == "OPTIONS" or request.url.path.startswith(self.SKIP_PREFIXES):
             return await call_next(request)
@@ -473,7 +487,19 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
                 target = await self._other_workspace(claims, uc_uid, user_bearer)
                 header_ws = str(target)
             if self.settings.ENTITLEMENT_CHECK_ENABLED:
-                org_id = await self._entitled_org(claims, target, user_bearer)
+                try:
+                    org_id = await self._entitled_org(
+                        claims, target, user_bearer, raise_unanswered=True
+                    )
+                except EntitlementUnansweredError as exc:
+                    # An outage is not a refusal: Ops-Center gave no answer
+                    # (timeout, connection error, 408/429/5xx, a body that is
+                    # not an answer), so the caller gets a retryable 503, never
+                    # the 403 "not included in your plan" (TPO-ERRMASK-FIX-1a).
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=ENTITLEMENT_UNANSWERED_DETAIL,
+                    ) from exc
                 if org_id is None:
                     raise HTTPException(
                         status_code=status.HTTP_403_FORBIDDEN, detail=NOT_ENTITLED_DETAIL

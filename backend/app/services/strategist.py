@@ -11,7 +11,8 @@ findings if the LLM is unavailable.
 
 from __future__ import annotations
 
-from typing import Any
+import hashlib
+from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import select
@@ -26,6 +27,7 @@ from app.engines.optimizers import optimize_roth_conversion, optimize_scorp_sala
 from app.engines.state_tax import StateTaxInput, calculate_state_tax
 from app.integrations.llm import chat, llm_enabled, strip_think
 from app.models.client import Client
+from app.models.memo import StrategistMemoCache
 from app.models.tax_year import ClientTaxYear, TaxSituationSnapshot
 from app.schemas.profile import PROFILE_NOTES_MAX_CHARS
 from app.services.entities import (
@@ -163,19 +165,23 @@ def _fit_context(context: str, budget: int) -> str:
     return context[: budget - len(_PROMPT_TRUNCATION_MARKER)] + _PROMPT_TRUNCATION_MARKER
 
 
-async def _author_memo(
+def _memo_prompt(
     client_name: str,
     situation: str,
     findings: list[dict[str, Any]],
-    settings: Any,
     *,
     objectives_block: str,
     trajectory_summary: str | None,
     return_block: str,
     source_documents_block: str = "",
-) -> str | None:
-    if not llm_enabled(settings) or not findings:
-        return None
+) -> str:
+    """TPO-LOSTREPLY-FIX-1 (R1): the EXACT prompt text sent to the model, split
+    out of ``_author_memo`` so it is a pure function (no DB, no LLM). The cache
+    digest covers this whole prompt — client name, situation, return block, the
+    objectives block (planning-profile notes), the trajectory summary and the
+    source-document block included — not just the findings: an advisor who edits
+    the planning profile or syncs a new source document while the findings stay
+    equal changes the prompt, and the memo must regenerate."""
     lines = []
     for f in findings:
         lines.append(
@@ -211,10 +217,38 @@ async def _author_memo(
         "COMPUTED FINDINGS (authoritative):\n" + "\n".join(lines) + "\n\nWrite the memo now."
     )
     context = _fit_context("\n".join(context_sections), _MAX_PROMPT_CHARS - len(head) - len(tail))
-    prompt = head + context + tail
+    return head + context + tail
+
+
+async def _author_memo(
+    client_name: str,
+    situation: str,
+    findings: list[dict[str, Any]],
+    settings: Any,
+    *,
+    objectives_block: str,
+    trajectory_summary: str | None,
+    return_block: str,
+    source_documents_block: str = "",
+    idempotency_key: str | None = None,
+) -> str | None:
+    if not llm_enabled(settings) or not findings:
+        return None
+    prompt = _memo_prompt(
+        client_name,
+        situation,
+        findings,
+        objectives_block=objectives_block,
+        trajectory_summary=trajectory_summary,
+        return_block=return_block,
+        source_documents_block=source_documents_block,
+    )
     reply = await chat(
         settings, [{"role": "user", "content": prompt}],
         model=settings.LLM_TEXT_MODEL, max_tokens=1400, no_think=True,
+        # TPO-LOSTREPLY-FIX-3: streaming runs forward an optional client
+        # Idempotency-Key so the gateway can dedupe a retried stream request.
+        idempotency_key=idempotency_key,
     )
     return strip_think(reply)
 
@@ -295,9 +329,66 @@ def _return_block(comp: Any, agg_corporate_tax_cents: int, state_tax_cents: int 
     return " ".join(parts)
 
 
-async def generate_strategist_memo(
-    db: AsyncSession, *, workspace_id: UUID, tax_year_id: UUID, settings: Any
+def compute_inputs_digest(settings: Any, prompt: str) -> str:
+    """TPO-LOSTREPLY-FIX-1 (R1): sha256 over ``LLM_TEXT_MODEL + "\\n" + prompt``.
+
+    The digest covers the FULL prompt the memo is authored from (client name,
+    situation, return block, objectives block, trajectory summary, source
+    documents, findings — see ``_memo_prompt``) plus the model that renders it,
+    NOT the reply. Same findings but an edited planning profile, a new source
+    document or a model swap therefore all change the digest and regenerate;
+    identical inputs hit the cache. Both the GET path and the FIX-2 POST
+    pre-check key on exactly this value, computed via the same ``_memo_prompt``."""
+    canonical = f"{settings.LLM_TEXT_MODEL}\n{prompt}"
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def memo_prompt_from_state(state: dict[str, Any]) -> str:
+    """The authoring prompt for an ``_engine_state`` result — the single place
+    that maps engine state to prompt kwargs, so the GET and the POST replay
+    pre-check digest byte-identical prompts for byte-identical state."""
+    trajectory = state["trajectory"]
+    return _memo_prompt(
+        state["client_name"],
+        state["situation"],
+        state["findings"],
+        objectives_block=state["objectives_block"],
+        trajectory_summary=trajectory.get("summary") if trajectory.get("available") else None,
+        return_block=state["return_block"],
+        source_documents_block=state["source_documents_block"],
+    )
+
+
+async def lookup_cached_memo(
+    db: AsyncSession, *, workspace_id: UUID, tax_year_id: UUID, inputs_digest: str
+) -> str | None:
+    """The newest cached memo for exactly these inputs, or None. RLS already
+    scopes the read to the bound workspace; the explicit filter keeps the
+    query honest outside a bound session."""
+    row: StrategistMemoCache | None = await db.scalar(
+        select(StrategistMemoCache)
+        .where(
+            StrategistMemoCache.workspace_id == workspace_id,
+            StrategistMemoCache.client_tax_year_id == tax_year_id,
+            StrategistMemoCache.inputs_digest == inputs_digest,
+        )
+        .order_by(StrategistMemoCache.created_at.desc(), StrategistMemoCache.id.desc())
+    )
+    return row.memo_text if row is not None else None
+
+
+async def _engine_state(
+    db: AsyncSession, *, workspace_id: UUID, tax_year_id: UUID
 ) -> dict[str, Any]:
+    """TPO-LOSTREPLY-FIX-2: the deterministic, NON-billed phase of the strategist —
+    every engine computation and context assembly up to the final ranked
+    findings and the prompt blocks the LLM reads. Split out of
+    ``generate_strategist_memo`` so the POST replay guard
+    (``memo.persist_strategist_run``) can decide BEFORE any gateway call whether
+    this request re-bills. ``workspace_id`` is not read here (the bound session's
+    RLS scopes every query); it is kept so callers pass the same fence they use
+    everywhere else."""
+    del workspace_id  # RLS-bound; every read below is already workspace-scoped.
     tax_year = await db.get(ClientTaxYear, tax_year_id)
     if tax_year is None:
         raise LookupError("client tax year not found")
@@ -487,17 +578,88 @@ async def generate_strategist_memo(
     )
     objectives_block = _objectives_block(profile)
     return_block = _return_block(comp, corp_tax, state_for_block)
-    memo = await _author_memo(
-        client_name, situation, findings, settings,
-        objectives_block=objectives_block,
-        trajectory_summary=trajectory.get("summary") if trajectory.get("available") else None,
-        return_block=return_block,
-        source_documents_block=_source_documents_block(tax_year),
-    )
 
     return {
-        "client_tax_year_id": str(tax_year_id),
+        "tax_year": tax_year,
         "client_name": client_name,
+        "profile": profile,
+        "comp": comp,
+        "marginal": marginal,
+        "findings": findings,
+        "trajectory": trajectory,
+        "situation": situation,
+        "objectives_block": objectives_block,
+        "return_block": return_block,
+        "source_documents_block": _source_documents_block(tax_year),
+    }
+
+
+async def engine_prompt_inputs(
+    db: AsyncSession, *, workspace_id: UUID, tax_year_id: UUID, settings: Any
+) -> tuple[list[dict[str, Any]], str]:
+    """``(findings, inputs_digest)`` for this tax year with NO LLM call, where
+    the digest is exactly the one the authoring cache keys on: sha256 over
+    model + the full ``_memo_prompt`` for the current engine state.
+    TPO-LOSTREPLY-FIX-2 exposes this so the POST replay guard can decide BEFORE
+    any gateway call; TPO-LOSTREPLY-FIX-1 (R1) widened the digest from the bare
+    findings to the whole prompt so a profile edit or a newly synced source
+    document (which change the prompt but not the findings) also regenerate."""
+    state = await _engine_state(db, workspace_id=workspace_id, tax_year_id=tax_year_id)
+    digest = compute_inputs_digest(settings, memo_prompt_from_state(state))
+    return cast(list[dict[str, Any]], state["findings"]), digest
+
+
+async def generate_strategist_memo(
+    db: AsyncSession, *, workspace_id: UUID, tax_year_id: UUID, settings: Any
+) -> dict[str, Any]:
+    """AI tax-strategist: deterministic engine findings + an LLM-authored memo.
+
+    TPO-LOSTREPLY-FIX-1: only the authoring bills, so it is gated on a digest of
+    the FULL authoring prompt (engine findings + client name, situation, return
+    block, objectives block, trajectory summary, source documents; see
+    ``_memo_prompt``) plus the model — not just the findings. When a memo already exists for this
+    exact digest it is served from the cache instead of re-billing the gateway
+    (page loads, refreshes, proxy retries and lost-reply client retries stop
+    reaching the LLM). A new digest means the inputs genuinely changed, so the
+    memo is generated (and stored). The response shape is byte-compatible with
+    the pre-cache service: the only change is WHERE the memo text comes from."""
+    state = await _engine_state(db, workspace_id=workspace_id, tax_year_id=tax_year_id)
+    findings = cast(list[dict[str, Any]], state["findings"])
+    trajectory = cast(dict[str, Any], state["trajectory"])
+    objectives_block = cast(str, state["objectives_block"])
+
+    inputs_digest = compute_inputs_digest(settings, memo_prompt_from_state(state))
+    memo = await lookup_cached_memo(
+        db, workspace_id=workspace_id, tax_year_id=tax_year_id, inputs_digest=inputs_digest
+    )
+    if memo is None:
+        memo = await _author_memo(
+            cast(str, state["client_name"]),
+            cast(str, state["situation"]),
+            findings,
+            settings,
+            objectives_block=objectives_block,
+            trajectory_summary=trajectory.get("summary") if trajectory.get("available") else None,
+            return_block=cast(str, state["return_block"]),
+            source_documents_block=cast(str, state["source_documents_block"]),
+        )
+        if memo is not None:
+            db.add(
+                StrategistMemoCache(
+                    workspace_id=workspace_id,
+                    client_tax_year_id=tax_year_id,
+                    inputs_digest=inputs_digest,
+                    memo_text=memo,
+                )
+            )
+            await db.flush()
+
+    tax_year = cast(ClientTaxYear, state["tax_year"])
+    comp = state["comp"]
+    marginal = state["marginal"]
+    return {
+        "client_tax_year_id": str(tax_year_id),
+        "client_name": state["client_name"],
         "tax_year": tax_year.tax_year,
         "current_total_tax_cents": comp.total_tax_cents,
         "marginal_rate": str(marginal),
@@ -507,7 +669,7 @@ async def generate_strategist_memo(
         ),
         "memo": memo,
         "memo_available": memo is not None,
-        "has_profile": profile is not None,
+        "has_profile": state["profile"] is not None,
         "objectives_summary": objectives_block or None,
         "trajectory": trajectory,
         "disclaimer": _DISCLAIMER,

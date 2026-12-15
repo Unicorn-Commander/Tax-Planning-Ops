@@ -61,14 +61,21 @@ def _timeout(request: httpx.Request) -> httpx.Response:
     raise httpx.ReadTimeout("fictional timeout", request=request)
 
 
+def _connect_error(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("fictional connection refused", request=request)
+
+
 ANSWERS: dict[str, Callable[[httpx.Request], httpx.Response]] = {
     "authorized-false": lambda r: httpx.Response(200, json=_body(False)),
     "401": lambda r: httpx.Response(401, json={"detail": "bad token"}),
     "403": lambda r: httpx.Response(403, json={"detail": "not a member"}),
+    "429": lambda r: httpx.Response(429, json={"detail": "slow down"}),
+    "500": lambda r: httpx.Response(500, json={"detail": "boom"}),
     "503": lambda r: httpx.Response(
         503, json={"detail": "Organization entitlements are temporarily unavailable."}
     ),
     "timeout": _timeout,
+    "connect-error": _connect_error,
     "malformed": lambda r: httpx.Response(200, content=b"not json"),
 }
 
@@ -222,12 +229,30 @@ def test_bound_self_serve_workspace_is_asked_for_its_own_org(ops_center, bound_o
     assert seen[0].url.params["org_id"] == ORG_B
 
 
-@pytest.mark.parametrize("answer", sorted(ANSWERS))
+REFUSAL_ANSWERS = ["401", "403", "authorized-false"]
+UNANSWERED_ANSWERS = ["429", "500", "503", "connect-error", "malformed", "timeout"]
+
+
+@pytest.mark.parametrize("answer", REFUSAL_ANSWERS)
 def test_refused_self_serve_caller_gets_403_and_no_workspace(ops_center, answer: str) -> None:
+    # A REAL answer (a 4xx refusal, or a 200 with authorized false) stays a 403.
     ops_center(ANSWERS[answer])
     resp, reached = _dispatch(_self_serve_claims())
     assert resp.status_code == 403
     assert REFUSED in resp.body.decode()
+    # The route (and get_tenant_db's ensure_workspace) never ran.
+    assert reached == {}
+
+
+@pytest.mark.parametrize("answer", UNANSWERED_ANSWERS)
+def test_unanswered_ops_center_gets_503_not_403(ops_center, answer: str) -> None:
+    """TPO-ERRMASK-FIX-1a: an Ops-Center outage (no answer) is a retryable 503
+    with the unanswered detail, never the 403 "not included in your plan"."""
+    ops_center(ANSWERS[answer])
+    resp, reached = _dispatch(_self_serve_claims())
+    assert resp.status_code == 503
+    assert authmod.ENTITLEMENT_UNANSWERED_DETAIL in resp.body.decode()
+    assert REFUSED not in resp.body.decode()
     # The route (and get_tenant_db's ensure_workspace) never ran.
     assert reached == {}
 

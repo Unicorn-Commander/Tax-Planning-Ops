@@ -496,7 +496,7 @@ def test_a_person_with_no_subject_is_refused(
     assert json.loads(resp.body.decode())["detail"] == "the token carries no subject"
 
 
-async def _any_org(*args: Any) -> UUID:
+async def _any_org(*args: Any, **kwargs: Any) -> UUID:
     return UUID(ORG_A)
 
 
@@ -823,11 +823,12 @@ def test_a_failed_question_is_not_a_no(
     resp, reached = _dispatch(claims, path="/api/v1/me")
     assert (resp.status_code, _detail(resp)) == (503, UNANSWERED)
     assert reached == {}
-    # A workspace named by the request keeps the door's plain refusal.
+    # A workspace named by the request takes the same 503 as the list path:
+    # an unanswered question is retryable, never a refusal (TPO-ERRMASK-FIX-1a).
     named, reached = _dispatch(
         claims, path="/api/v1/me", headers={"X-Workspace-Id": str(SIX[2])}
     )
-    assert (named.status_code, _detail(named)) == (403, REFUSED)
+    assert (named.status_code, _detail(named)) == (503, UNANSWERED)
     assert reached == {}
 
 

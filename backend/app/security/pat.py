@@ -29,6 +29,7 @@ matches how GitHub PATs, Stripe API keys, etc. are stored.
 from __future__ import annotations
 
 import hashlib
+import logging
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -37,6 +38,8 @@ from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = logging.getLogger("tax_planning_ops.pat")
 
 PAT_PREFIX = "tpo_pat_"
 """Wire-format prefix. MUST stay in sync with any .well-known MCP descriptor."""
@@ -383,20 +386,31 @@ async def find_active_pat_by_token(
 
 
 async def touch_last_used(session: AsyncSession, pat_id: UUID) -> None:
-    """Update last_used_at. Best-effort: never raises (caller logs + continues)."""
+    """Update last_used_at. Best-effort: never raises (the caller continues).
+
+    The UPDATE runs inside a savepoint (TPO-TX-P3-1): a DB failure aborts only
+    that statement, so the surrounding transaction -- and the caller's session
+    for its next statement -- stays usable (no 25P02). The failure leaves ONE
+    warning naming the pat id prefix (first 8 chars) and the exception class;
+    never the token, never the exception text."""
     try:
-        await session.execute(
-            text(
-                """
-                UPDATE personal_access_token
-                SET last_used_at = now()
-                WHERE id = :pat_id
-                """
-            ),
-            {"pat_id": str(pat_id)},
+        async with session.begin_nested():
+            await session.execute(
+                text(
+                    """
+                    UPDATE personal_access_token
+                    SET last_used_at = now()
+                    WHERE id = :pat_id
+                    """
+                ),
+                {"pat_id": str(pat_id)},
+            )
+    except Exception as exc:
+        logger.warning(
+            "pat last_used_at bump failed: pat_id=%s error=%s",
+            str(pat_id)[:8],
+            type(exc).__name__,
         )
-    except Exception:  # noqa: S110  # pragma: no cover - never block auth on telemetry
-        pass
 
 
 __all__ = (

@@ -1,10 +1,11 @@
 """The entitlement door end to end: real app, real Postgres, fake Ops-Center.
 
 An entitled self-serve caller gets 200 on /me and their uuid5(sub) workspace
-row; every refused caller (authorized false / 401 / 403 / 503 / timeout /
-malformed) gets 403 and NO workspaces or workspace_membership row. A member
-whose workspace claim is fine but whose org lost tax_ops_access gets 403. With
-the flag off, today's behaviour holds (ship dark first). The door asks about
+row; every refused caller (authorized false / 401 / 403) gets 403 and every
+unanswered one (503 / timeout / malformed) gets a retryable 503, and NEITHER
+writes a workspaces or workspace_membership row. A member whose workspace
+claim is fine but whose org lost tax_ops_access gets 403. With the flag off,
+today's behaviour holds (ship dark first). The door asks about
 the workspace's OWN org (workspaces.org_id): a caller entitled in org A who
 holds a claim for org B's workspace is refused, a self-serve workspace is bound
 to the org Ops-Center answers, and a bound org cannot be changed.
@@ -102,10 +103,15 @@ def ALWAYS_ORG_A(request: httpx.Request) -> httpx.Response:  # noqa: N802
     """Entitled in org A, whatever org was asked for."""
     return httpx.Response(200, json=_body(True, ORG_A))
 
+# A REAL answer: a 4xx refusal or a 200 with authorized false.
 REFUSALS: dict[str, Callable[[httpx.Request], httpx.Response]] = {
     "authorized-false": lambda r: httpx.Response(200, json=_body(False)),
     "401": lambda r: httpx.Response(401, json={"detail": "bad token"}),
     "403": lambda r: httpx.Response(403, json={"detail": "not a member"}),
+}
+# Ops-Center gave no answer (an outage): a retryable 503, never a refusal
+# (TPO-ERRMASK-FIX-1a).
+UNANSWERED_ANSWERS: dict[str, Callable[[httpx.Request], httpx.Response]] = {
     "503": lambda r: httpx.Response(
         503, json={"detail": "Organization entitlements are temporarily unavailable."}
     ),
@@ -301,6 +307,26 @@ async def test_refused_signup_gets_403_and_no_workspace_row(
     response = _me(client, _sign(sub))
     assert response.status_code == 403, response.text
     assert response.json() == {"detail": REFUSED}
+    assert await _workspace_rows(admin_conn, derived) == 0
+    assert await _membership_rows(admin_conn, sub) == 0
+
+
+@pytest.mark.parametrize("answer", sorted(UNANSWERED_ANSWERS))
+async def test_unanswered_ops_center_gets_503_and_no_workspace_row(
+    make_client: Any, admin_conn: Any, answer: str
+) -> None:
+    """TPO-ERRMASK-FIX-1a: an Ops-Center outage is a retryable 503 with the
+    unanswered detail, and (like a refusal) writes no workspace row."""
+    from app.core.auth import ENTITLEMENT_UNANSWERED_DETAIL, derive_self_serve_workspace
+
+    sub = f"fictional-unanswered-{answer}-{uuid4()}"
+    derived = derive_self_serve_workspace({"sub": sub})
+    assert derived is not None
+    client = make_client(enabled=True, ops_center=UNANSWERED_ANSWERS[answer])
+    response = _me(client, _sign(sub))
+    assert response.status_code == 503, response.text
+    assert response.json() == {"detail": ENTITLEMENT_UNANSWERED_DETAIL}
+    assert REFUSED not in response.text
     assert await _workspace_rows(admin_conn, derived) == 0
     assert await _membership_rows(admin_conn, sub) == 0
 
