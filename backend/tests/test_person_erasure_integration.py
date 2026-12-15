@@ -107,19 +107,139 @@ async def _snapshot(conn: Any) -> dict[str, str]:
     return out
 
 
+async def _person_rows(conn: Any, who: str) -> dict[str, list[str]]:
+    """Every row EXACTLY keyed by ``who`` in each destructive-rule table, as
+    t::text. Exact equality on purpose: a row captured here only exists if a
+    rule keyed with LIKE '%...%' would also wrongly claim it."""
+    out: dict[str, list[str]] = {}
+    single = {
+        "workspace_membership": "user_uc_uid",
+        "personal_access_token": "owner_uc_uid",
+        "strategist_run": "actor_uc_uid",
+        "memo": "signed_by",
+        "extracted_return": "confirmed_by",
+        "realized_outcome": "reconciled_by",
+        "business_entity": "accounting_ops_linked_by",
+        "client": "accounting_ops_linked_by",
+    }
+    for table, col in single.items():
+        rows = (
+            await conn.execute(
+                text(f"SELECT t::text FROM {table} t WHERE {col} = :u ORDER BY t::text"),  # noqa: S608,E501
+                {"u": who},
+            )
+        ).all()
+        out[table] = [r[0] for r in rows]
+    rows = (
+        await conn.execute(
+            text(
+                "SELECT i::text FROM workspace_invitation i "
+                "WHERE i.created_by_uc_uid = :u OR i.invitee_uc_uid = :u "
+                "ORDER BY i::text"
+            ),
+            {"u": who},
+        )
+    ).all()
+    out["workspace_invitation"] = [r[0] for r in rows]
+    return out
+
+
+async def _own_rows(c: Any, ws: Any, who: str, ty: Any) -> None:
+    """One row for person ``who`` in EVERY destructive-rule table under
+    workspace ``ws`` (PAT, invitation, and one row per ATTRIBUTION table;
+    membership is seeded separately). Used for the ws1 colleague twin and for
+    the ws2 bystander (R-1)."""
+    await c.execute(
+        text(
+            "INSERT INTO personal_access_token (owner_uc_uid, name, secret_hash, "
+            "secret_prefix) VALUES (:u, 'tok', decode(md5(:s), 'hex'), 'tpo_pat_x')"
+        ),
+        {"u": who, "s": uuid4().hex},
+    )
+    await c.execute(
+        text(
+            "INSERT INTO workspace_invitation (workspace_id, token_hash, "
+            "expires_at, created_by_uc_uid, invitee_uc_uid) "
+            "VALUES (:w, :h, now() + interval '7 days', :by, :inv)"
+        ),
+        {
+            "w": str(ws),
+            "h": hashlib.sha256(f"inv-{who}-{uuid4()}".encode()).hexdigest(),
+            "by": who,
+            "inv": who,
+        },
+    )
+    await c.execute(
+        text(
+            "INSERT INTO strategist_run (id, workspace_id, client_tax_year_id, "
+            "current_total_tax_cents, total_savings_identified_cents, "
+            "marginal_rate, payload_hash, actor_uc_uid) VALUES "
+            "(gen_random_uuid(), :w, :ty, 100, 5, 0.22, :ph, :u)"
+        ),
+        {
+            "w": str(ws),
+            "ty": str(ty),
+            "ph": hashlib.sha256(f"run-{who}-{ty}".encode()).hexdigest(),
+            "u": who,
+        },
+    )
+    await c.execute(
+        text(
+            "INSERT INTO memo (id, workspace_id, client_tax_year_id, version, "
+            "status, signed_by) VALUES (gen_random_uuid(), :w, :ty, 1, "
+            "'signed', :u)"
+        ),
+        {"w": str(ws), "ty": str(ty), "u": who},
+    )
+    await c.execute(
+        text(
+            "INSERT INTO extracted_return (id, workspace_id, client_tax_year_id, "
+            "source_blob_key, form_type, extraction_status, confirmed_by) "
+            "VALUES (gen_random_uuid(), :w, :ty, :blob, '1040', 'confirmed', :u)"
+        ),
+        {
+            "w": str(ws),
+            "ty": str(ty),
+            "blob": f"blob/{uuid4().hex}",
+            "u": who,
+        },
+    )
+    await c.execute(
+        text(
+            "INSERT INTO realized_outcome (id, workspace_id, client_tax_year_id, "
+            "realized_tax_year, planned_savings_cents, reconciled_by) VALUES "
+            "(gen_random_uuid(), :w, :ty, 2025, 50, :u)"
+        ),
+        {"w": str(ws), "ty": str(ty), "u": who},
+    )
+    await c.execute(
+        text(
+            "INSERT INTO business_entity (id, workspace_id, client_tax_year_id, "
+            "kind, name, accounting_ops_linked_by) VALUES (gen_random_uuid(), "
+            ":w, :ty, 's-corp', 'Co', :u)"
+        ),
+        {"w": str(ws), "ty": str(ty), "u": who},
+    )
+
+
 async def _seed(engine: AsyncEngine, victim_id: str | None = None) -> dict[str, Any]:
     """ws1: boss active owner + victim active member + colleague active
-    member. ws2: victim active member (the --all-workspaces case). ws3: the
-    boss's, the victim has nothing there. Victim AND colleague own rows in
-    every destructive-rule table, side by side, plus victim audit rows
-    written through the real chained mechanism."""
+    member.     ws2: victim active member (the --all-workspaces case), plus a bystander
+    "other" (R-1) who must NEVER be touched by the victim's erasure. Each
+    bystander holds a FULL row set in ws2:
+    a membership, a PAT, an invitation and one row in every ATTRIBUTION
+    table. ws3: the boss's, the victim has nothing there. Victim AND colleague
+    own rows in every destructive-rule table, side by side, plus victim audit
+    rows written through the real chained mechanism."""
+    victim = victim_id or f"victim-{uuid4()}"
     env: dict[str, Any] = {
         "ws1": uuid4(),
         "ws2": uuid4(),
         "ws3": uuid4(),
-        "victim": victim_id or f"victim-{uuid4()}",
+        "victim": victim,
         "colleague": f"colleague-{uuid4()}",
         "boss": f"boss-{uuid4()}",
+        "other": f"other-{uuid4()}",
     }
     ty1, ty2 = uuid4(), uuid4()
     async with engine.begin() as c:
@@ -134,6 +254,7 @@ async def _seed(engine: AsyncEngine, victim_id: str | None = None) -> dict[str, 
             (env["ws1"], env["colleague"], "member"),
             (env["ws2"], env["victim"], "member"),
             (env["ws3"], env["boss"], "owner"),
+            (env["ws2"], env["other"], "member"),
         ):
             await c.execute(
                 text(
@@ -171,84 +292,36 @@ async def _seed(engine: AsyncEngine, victim_id: str | None = None) -> dict[str, 
                 {"i": str(ty), "w": str(env["ws1"]), "skip": pick - 1},
             )
         # victim rows + colleague twins, side by side in ws1.
-        for who, ty in ((env["victim"], ty1), (env["colleague"], ty2)):
-            ws = env["ws1"]
+        await _own_rows(c, env["ws1"], env["victim"], ty1)
+        await _own_rows(c, env["ws1"], env["colleague"], ty2)
+        # ws2 bystander "other", FULL row set (R-1): its own client + tax
+        # year under ws2, then the same row set as the ws1 colleague twin.
+        for who in (env["other"],):
+            bystander_client = (
+                await c.execute(
+                    text(
+                        "INSERT INTO client (id, workspace_id, display_name, "
+                        "filing_status_default, status, accounting_ops_linked_by) "
+                        "VALUES (gen_random_uuid(), :w, 'Bystander Client', "
+                        "'single', 'active', :by) RETURNING id"
+                    ),
+                    {"w": str(env["ws2"]), "by": who},
+                )
+            ).scalar_one()
+            bystander_ty = uuid4()
             await c.execute(
                 text(
-                    "INSERT INTO personal_access_token (owner_uc_uid, name, secret_hash, "
-                    "secret_prefix) VALUES (:u, 'tok', decode(md5(:s), 'hex'), 'tpo_pat_x')"
-                ),
-                {"u": who, "s": uuid4().hex},
-            )
-            await c.execute(
-                text(
-                    "INSERT INTO workspace_invitation (workspace_id, token_hash, "
-                    "expires_at, created_by_uc_uid, invitee_uc_uid) "
-                    "VALUES (:w, :h, now() + interval '7 days', :by, :inv)"
-                ),
-                {
-                    "w": str(ws),
-                    "h": hashlib.sha256(f"inv-{who}-{uuid4()}".encode()).hexdigest(),
-                    "by": who,
-                    "inv": who,
-                },
-            )
-            await c.execute(
-                text(
-                    "INSERT INTO strategist_run (id, workspace_id, client_tax_year_id, "
-                    "current_total_tax_cents, total_savings_identified_cents, "
-                    "marginal_rate, payload_hash, actor_uc_uid) VALUES "
-                    "(gen_random_uuid(), :w, :ty, 100, 5, 0.22, :ph, :u)"
+                    "INSERT INTO client_tax_year (id, workspace_id, client_id, "
+                    "tax_year, role, filing_status) VALUES "
+                    "(:i, :w, :cl, 2026, 'primary', 'single')"
                 ),
                 {
-                    "w": str(ws),
-                    "ty": str(ty),
-                    "ph": hashlib.sha256(f"run-{who}".encode()).hexdigest(),
-                    "u": who,
+                    "i": str(bystander_ty),
+                    "w": str(env["ws2"]),
+                    "cl": str(bystander_client),
                 },
             )
-            await c.execute(
-                text(
-                    "INSERT INTO memo (id, workspace_id, client_tax_year_id, version, "
-                    "status, signed_by) VALUES (gen_random_uuid(), :w, :ty, :ver, "
-                    "'signed', :u)"
-                ),
-                {
-                    "w": str(ws),
-                    "ty": str(ty),
-                    "u": who,
-                    "ver": 1 if who == env["victim"] else 2,
-                },
-            )
-            await c.execute(
-                text(
-                    "INSERT INTO extracted_return (id, workspace_id, client_tax_year_id, "
-                    "source_blob_key, form_type, extraction_status, confirmed_by) "
-                    "VALUES (gen_random_uuid(), :w, :ty, :blob, '1040', 'confirmed', :u)"
-                ),
-                {
-                    "w": str(ws),
-                    "ty": str(ty),
-                    "blob": f"blob/{uuid4().hex}",
-                    "u": who,
-                },
-            )
-            await c.execute(
-                text(
-                    "INSERT INTO realized_outcome (id, workspace_id, client_tax_year_id, "
-                    "realized_tax_year, planned_savings_cents, reconciled_by) VALUES "
-                    "(gen_random_uuid(), :w, :ty, 2025, 50, :u)"
-                ),
-                {"w": str(ws), "ty": str(ty), "u": who},
-            )
-            await c.execute(
-                text(
-                    "INSERT INTO business_entity (id, workspace_id, client_tax_year_id, "
-                    "kind, name, accounting_ops_linked_by) VALUES (gen_random_uuid(), "
-                    ":w, :ty, 's-corp', 'Co', :u)"
-                ),
-                {"w": str(ws), "ty": str(ty), "u": who},
-            )
+            await _own_rows(c, env["ws2"], who, bystander_ty)
     async with AsyncSession(engine) as s:
         for i in range(2):
             await append_audit_event(
@@ -459,6 +532,35 @@ async def test_apply_changes_exactly_planned_rows_and_no_other_users_rows(
         assert victim_audit_after == victim_audit_before
     async with AsyncSession(engine) as s:
         assert await verify_audit_chain(s, env["ws1"])
+
+
+async def test_other_person_full_row_set_survives_apply_byte_identical(
+    engine: AsyncEngine,
+) -> None:
+    """R-1: the ws2 bystander "other" owns a membership, a PAT, an invitation
+    and one row in EVERY attribution table. Snapshot those rows before apply
+    and demand them back byte-identical afterwards: a rule that overshoots the
+    victim's keys (a degraded LIKE, a wrong column, a global UPDATE) shows up
+    as a changed or vanished row here."""
+    env = await _seed(engine)
+    async with engine.connect() as c:
+        before = await _person_rows(c, env["other"])
+    assert {t: len(v) for t, v in before.items()} == {
+        "workspace_membership": 1,
+        "personal_access_token": 1,
+        "workspace_invitation": 1,
+        "strategist_run": 1,
+        "memo": 1,
+        "extracted_return": 1,
+        "realized_outcome": 1,
+        "business_entity": 1,
+        "client": 1,
+    }, "seed did not give the bystander a full row set"
+    report = await _apply(env, engine)
+    assert report.ledger_written and not report.no_op
+    async with engine.connect() as c:
+        after = await _person_rows(c, env["other"])
+    assert after == before, "apply touched the bystander's rows"
 
 
 async def test_apply_refuses_without_hold_check_and_writes_nothing(
