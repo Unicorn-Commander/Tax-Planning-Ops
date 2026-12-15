@@ -148,7 +148,7 @@ async def _own_rows(c: Any, ws: Any, who: str, ty: Any) -> None:
     """One row for person ``who`` in EVERY destructive-rule table under
     workspace ``ws`` (PAT, invitation, and one row per ATTRIBUTION table;
     membership is seeded separately). Used for the ws1 colleague twin and for
-    the ws2 bystander (R-1)."""
+    the ws2 bystanders (R-1, R-2)."""
     await c.execute(
         text(
             "INSERT INTO personal_access_token (owner_uc_uid, name, secret_hash, "
@@ -224,9 +224,11 @@ async def _own_rows(c: Any, ws: Any, who: str, ty: Any) -> None:
 
 async def _seed(engine: AsyncEngine, victim_id: str | None = None) -> dict[str, Any]:
     """ws1: boss active owner + victim active member + colleague active
-    member.     ws2: victim active member (the --all-workspaces case), plus a bystander
-    "other" (R-1) who must NEVER be touched by the victim's erasure. Each
-    bystander holds a FULL row set in ws2:
+    member.     ws2: victim active member (the --all-workspaces case), plus bystanders
+    who must NEVER be touched by the victim's erasure: "other" (R-1) and two
+    persons whose keys CONTAIN the victim's key as a strict substring,
+    "x<victim>" and "<victim>-2" (R-2: a rule degraded to LIKE '%key%' would
+    eat them). Each bystander holds a FULL row set in ws2:
     a membership, a PAT, an invitation and one row in every ATTRIBUTION
     table. ws3: the boss's, the victim has nothing there. Victim AND colleague
     own rows in every destructive-rule table, side by side, plus victim audit
@@ -240,6 +242,8 @@ async def _seed(engine: AsyncEngine, victim_id: str | None = None) -> dict[str, 
         "colleague": f"colleague-{uuid4()}",
         "boss": f"boss-{uuid4()}",
         "other": f"other-{uuid4()}",
+        "super_a": f"x{victim}",
+        "super_b": f"{victim}-2",
     }
     ty1, ty2 = uuid4(), uuid4()
     async with engine.begin() as c:
@@ -255,6 +259,8 @@ async def _seed(engine: AsyncEngine, victim_id: str | None = None) -> dict[str, 
             (env["ws2"], env["victim"], "member"),
             (env["ws3"], env["boss"], "owner"),
             (env["ws2"], env["other"], "member"),
+            (env["ws2"], env["super_a"], "member"),
+            (env["ws2"], env["super_b"], "member"),
         ):
             await c.execute(
                 text(
@@ -294,9 +300,9 @@ async def _seed(engine: AsyncEngine, victim_id: str | None = None) -> dict[str, 
         # victim rows + colleague twins, side by side in ws1.
         await _own_rows(c, env["ws1"], env["victim"], ty1)
         await _own_rows(c, env["ws1"], env["colleague"], ty2)
-        # ws2 bystander "other", FULL row set (R-1): its own client + tax
-        # year under ws2, then the same row set as the ws1 colleague twin.
-        for who in (env["other"],):
+        # ws2 bystanders, FULL row sets (R-1 "other"; R-2 superstring keys):
+        # each gets its own client + tax year under ws2, then that row set.
+        for who in (env["other"], env["super_a"], env["super_b"]):
             bystander_client = (
                 await c.execute(
                     text(
@@ -561,6 +567,49 @@ async def test_other_person_full_row_set_survives_apply_byte_identical(
     async with engine.connect() as c:
         after = await _person_rows(c, env["other"])
     assert after == before, "apply touched the bystander's rows"
+
+
+async def test_superstring_keys_are_never_matched_by_a_rule(
+    engine: AsyncEngine,
+) -> None:
+    """R-2: ws2 holds persons keyed x<victim> and <victim>-2: the victim's key
+    is a strict substring of theirs. Full row sets for both. If ANY rule or
+    the post-apply read-back degraded from exact equality (= ANY / = :key) to
+    LIKE '%key%', the plan-count assertion would grow, the read-back would
+    abort the apply (no ledger row) and the byte-identity check would show
+    eaten bystander rows."""
+    env = await _seed(engine)
+    assert env["victim"] in env["super_a"] and env["victim"] != env["super_a"]
+    assert env["victim"] in env["super_b"] and env["victim"] != env["super_b"]
+    async with engine.connect() as c:
+        before = {}
+        for who in (env["super_a"], env["super_b"]):
+            rows = await _person_rows(c, who)
+            assert all(len(v) == 1 for v in rows.values()), "superseed incomplete"
+            before[who] = rows
+    plan = await plan_person_erasure(
+        engine, person_id=env["victim"], workspace_id=env["ws1"]
+    )
+    counts = {p.rule.name: p.matches for p in plan.plans}
+    assert counts == {
+        "membership": 2,
+        "invitation_author": 1,
+        "invitation_invitee": 1,
+        "pat_owner": 1,
+        "strategist_actor": 1,
+        "memo_signer": 1,
+        "return_confirmer": 1,
+        "outcome_reconciler": 1,
+        "client_linker": 3,
+        "entity_linker": 1,
+    }, "plan count no longer ignores superstring-keyed rows"
+    report = await _apply(env, engine)
+    assert report.ledger_written and not report.no_op, "read-back matched superstrings"
+    async with engine.connect() as c:
+        for who in (env["super_a"], env["super_b"]):
+            assert await _person_rows(c, who) == before[who], (
+                f"{who}: rows changed by the victim's erasure"
+            )
 
 
 async def test_apply_refuses_without_hold_check_and_writes_nothing(
