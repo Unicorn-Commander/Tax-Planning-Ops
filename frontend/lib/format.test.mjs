@@ -26,6 +26,15 @@ test("parseM1AdjustmentCents rejects bad text with null, never 0", () => {
   }
 });
 
+test("parseM1AdjustmentCents gates the raw text before any Number conversion", () => {
+  // TPO-MSD2-R1-2: forms Number would happily (mis)read, bad grouping and
+  // over-precise cents must be rejected by the shape check itself.
+  const bad = ["1,20", "12 34", "0x10", "0b101", "1e3", "5$", "1,2,3", "1.005"];
+  for (const text of bad) {
+    assert.equal(parseM1AdjustmentCents(text), null, `expected null for ${JSON.stringify(text)}`);
+  }
+});
+
 test("parseM1AdjustmentCents enforces the sane magnitude bound", () => {
   assert.equal(parseM1AdjustmentCents("1000000000"), M1_MAX_ADJUSTMENT_CENTS); // exactly $1B
   assert.equal(parseM1AdjustmentCents("-1000000000"), -M1_MAX_ADJUSTMENT_CENTS);
