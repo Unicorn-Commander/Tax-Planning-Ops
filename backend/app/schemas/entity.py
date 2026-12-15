@@ -4,9 +4,15 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 EntityKind = Literal["schedule_c", "partnership_k1", "s_corp_k1", "schedule_e", "c_corp"]
+
+# Sane bound for the net Schedule M-1 book-to-tax adjustment: +/- $1,000,000,000.
+# Mirrors parseM1AdjustmentCents on the frontend (TPO-MSD2-T2). The bound is a
+# magnitude check on an already-integer value, not a clamp: out-of-range input
+# is a 422, never a silently narrowed figure.
+M1_MAX_ADJUSTMENT_CENTS = 100_000_000_000
 
 
 class BusinessEntityFields(BaseModel):
@@ -55,6 +61,16 @@ class BusinessEntityOut(BusinessEntityFields):
 
 
 class BookToTaxAdjustmentIn(BaseModel):
-    """Set the net Schedule M-1 book-to-tax adjustment (cents) on a C-corp entity."""
+    """Set the net Schedule M-1 book-to-tax adjustment (cents) on a C-corp entity.
 
-    book_to_tax_adjustment_cents: int = 0
+    The value is an integer count of cents and must stay inside a sane bound:
+    a float string, NaN, infinity or an absurd magnitude is refused with 422
+    rather than coerced (TPO-MSD2-T2).
+    """
+
+    book_to_tax_adjustment_cents: int = Field(
+        default=0,
+        ge=-M1_MAX_ADJUSTMENT_CENTS,
+        le=M1_MAX_ADJUSTMENT_CENTS,
+        strict=True,
+    )

@@ -20,7 +20,7 @@
 
 import { useEffect, useMemo, useState, useCallback } from "react";
 import api from "@/lib/api";
-import { centsToUSD } from "@/lib/format";
+import { centsToUSD, parseM1AdjustmentCents } from "@/lib/format";
 import { useClientOverview } from "@/components/client-overview";
 import { DevOnly } from "@/components/dev-only";
 import {
@@ -147,6 +147,7 @@ export default function EntitiesPage() {
   const [entLoading, setEntLoading] = useState(true);
   const [scorpOpt, setScorpOpt] = useState<ScorpOptimize | null>(null);
   const [m1Draft, setM1Draft] = useState<Record<string, string>>({});
+  const [m1Error, setM1Error] = useState<Record<string, string>>({});
   const [savingM1, setSavingM1] = useState<string | null>(null);
   const [syncing, setSyncing] = useState<string | null>(null); // entity id being synced
 
@@ -213,7 +214,15 @@ export default function EntitiesPage() {
   const saveM1 = useCallback(
     async (entityId: string, dollars: string) => {
       if (!taxYearId) return;
-      const cents = Math.round((parseFloat(dollars) || 0) * 100);
+      // TPO-MSD2-T2: never parseFloat(dollars) || 0 - that read "1,200.00" as
+      // $1.00 and any bad text as $0. The money parser rejects both; an inline
+      // error shows and nothing is submitted.
+      const cents = parseM1AdjustmentCents(dollars);
+      if (cents === null) {
+        setM1Error((d) => ({ ...d, [entityId]: "enter a valid dollar amount" }));
+        return;
+      }
+      setM1Error((d) => ({ ...d, [entityId]: "" }));
       setSavingM1(entityId);
       try {
         await api.post(
@@ -767,7 +776,7 @@ export default function EntitiesPage() {
                         <span className="flex flex-wrap items-center gap-1.5">
                           <span className="font-mono text-[10.5px] text-[var(--g-ink-3)]">$</span>
                           <input
-                            type="number"
+                            type="text"
                             inputMode="decimal"
                             placeholder="0"
                             defaultValue={
@@ -775,8 +784,11 @@ export default function EntitiesPage() {
                                 ? (e.book_to_tax_adjustment_cents / 100).toString()
                                 : ""
                             }
-                            onChange={(ev) => setM1Draft((d) => ({ ...d, [e.id]: ev.target.value }))}
-                            title="Net Schedule M-1 book-to-tax adjustment (book → taxable)"
+                            onChange={(ev) => {
+                              setM1Draft((d) => ({ ...d, [e.id]: ev.target.value }));
+                              setM1Error((d) => ({ ...d, [e.id]: "" }));
+                            }}
+                            title="Net Schedule M-1 book-to-tax adjustment (book → taxable). Commas and a leading $ are accepted."
                             className="h-6 w-24 rounded-[6px] border border-[var(--g-hairline)] bg-[var(--g-bg)] px-1.5 text-[11px] text-[var(--g-ink)] outline-none focus:border-[var(--agent)]"
                           />
                           <MiniButton
@@ -790,6 +802,9 @@ export default function EntitiesPage() {
                           >
                             {savingM1 === e.id ? "…" : "Set"}
                           </MiniButton>
+                          {m1Error[e.id] ? (
+                            <span className="font-mono text-[10px] tone-cost">{m1Error[e.id]}</span>
+                          ) : null}
                           <span className="font-mono text-[10.5px] text-[var(--g-ink-3)]">
                             = {centsToUSD(e.amount_cents + (e.book_to_tax_adjustment_cents || 0))} taxable
                           </span>
