@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import async_session_maker, bind_session_context
 from app.models.membership import WorkspaceMembership
 from app.models.workspace import Workspace
+from app.services.erasure import erased_token
 
 
 async def _set_uc_uid(session: AsyncSession, uc_uid: str) -> None:
@@ -123,24 +124,43 @@ async def membership_states(
     """workspace -> {key -> deleted_at (None: an active row)}, for every row
     stored under ``keys`` in ``workspace_ids``; no row, no entry.
 
+    A TPO-ERASE-1 erasure pseudonymizes the subject on the membership row
+    (``user_uc_uid`` becomes ``erased_token(key)``, anti-resurrection fence),
+    so each key is ALSO looked up under its erasure pseudonym and any such row
+    counts as this key's, REMOVED: an erased person stays removed for every
+    reader of this fence, and only migration 0027's policy lets the app role
+    see their own tombstone row at all. When a key has both a raw and an
+    erased row in one workspace, an ACTIVE raw row wins (the person was let
+    back in by a fresh invitation); among tombstones the newest deletion
+    wins.
+
     One read per key with that key bound (RLS only shows the bound subject's
-    rows) AND named in the query: RLS is never the only user filter here, or a
-    session that bypasses it would judge one person by another's row. Rebinds
-    the session's uc_uid. Not cached: a removal is seen by the next request.
-    ANY error propagates; the caller must refuse, never read it as "not
-    removed"."""
+    rows, plus their own tombstone since 0027) AND named in the query: RLS is
+    never the only user filter here, or a session that bypasses it would judge
+    one person by another's row. Rebinds the session's uc_uid. Not cached: a
+    removal is seen by the next request. ANY error propagates; the caller must
+    refuse, never read it as "not removed"."""
     wanted = set(workspace_ids)
     states: dict[uuid.UUID, dict[str, datetime | None]] = {}
     for key in keys if wanted else ():
         await _set_uc_uid(session, key)
         rows = await session.execute(
             select(WorkspaceMembership.workspace_id, WorkspaceMembership.deleted_at).where(
-                WorkspaceMembership.user_uc_uid == key,
+                WorkspaceMembership.user_uc_uid.in_((key, erased_token(key))),
                 WorkspaceMembership.workspace_id.in_(wanted),
             )
         )
+        per_workspace: dict[uuid.UUID, list[datetime | None]] = {}
         for workspace_id, deleted_at in rows:
-            states.setdefault(workspace_id, {})[key] = deleted_at
+            per_workspace.setdefault(workspace_id, []).append(deleted_at)
+        for workspace_id, deletions in per_workspace.items():
+            if any(deleted_at is None for deleted_at in deletions):
+                merged: datetime | None = None
+            else:
+                newest = max(at for at in deletions if at is not None)
+                previous = states.get(workspace_id, {}).get(key)
+                merged = max(previous, newest) if previous is not None else newest
+            states.setdefault(workspace_id, {})[key] = merged
     return states
 
 
@@ -149,7 +169,9 @@ async def removed_workspace_ids(
 ) -> set[uuid.UUID]:
     """The workspaces of ``workspace_ids`` this person was removed from: a
     soft-deleted row under some key and an ACTIVE row under none (an old row
-    removed beside a live one leaves the person in). No row at all is not a
+    removed beside a live one leaves the person in). An erased person's
+    tombstone row (TPO-ERASE-1) counts as the removed row of the raw key it
+    was written from, so erasure keeps them removed. No row at all is not a
     removal: managed access stays Ops-Center-owned."""
     if not keys:
         return set()
