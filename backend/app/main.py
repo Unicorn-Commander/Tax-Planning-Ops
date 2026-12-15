@@ -5,8 +5,9 @@ import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.api.admin import router as admin_router
 from app.api.agents import router as agents_router
@@ -46,6 +47,7 @@ from app.middleware.security_headers import SecurityHeadersMiddleware
 from app.middleware.upload_cap import UploadCapMiddleware
 from app.oauth_discovery import MCPPathCORSMiddleware, log_public_origin_config
 from app.oauth_discovery import router as oauth_discovery_router
+from app.services.tax_config import TaxBracketConfigError
 
 
 @asynccontextmanager
@@ -192,6 +194,23 @@ def create_app() -> FastAPI:
     # C-corp / 1120 standalone planning view (federal + state corp tax, AET,
     # double-tax, salary/dividend optimization).
     app.include_router(corporate_router, prefix="/api/v1")
+
+    # TPO-MSD2-R1-1: a stored partial auxiliary_schedules override (a row that
+    # predates the write gate) raises TaxBracketConfigError deep in every
+    # compute path that loads the bracket config: clients analysis, corporate,
+    # plans POST/PATCH, agents propose-plan + scan-book, matrix, the strategist
+    # stream. None of those routes catches it, so it used to 500 with no
+    # message body. One app-level handler turns it into a 409 whose JSON
+    # detail names the missing/invalid keys, so the refusal to compute is
+    # visible to the client instead of looking like a server crash. The admin
+    # PUT write gate is unaffected: its route-local ValueError catch runs
+    # first and still answers 422.
+    @app.exception_handler(TaxBracketConfigError)
+    async def tax_bracket_config_error_handler(
+        _request: Request, exc: TaxBracketConfigError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=status.HTTP_409_CONFLICT, content={"detail": str(exc)})
+
     return app
 
 

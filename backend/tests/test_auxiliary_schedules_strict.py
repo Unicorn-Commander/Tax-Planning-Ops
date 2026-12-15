@@ -17,6 +17,7 @@ validation fires before any query runs.
 from __future__ import annotations
 
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -24,8 +25,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app.api.admin as admin_api
+from app.db.session import get_tenant_db
 from app.main import create_app
 from app.models.tax_config import TaxBracketSet
+from app.models.tax_year import ClientTaxYear
 from app.services.tax_config import (
     TaxBracketConfigError,
     _auxiliary_from_json,
@@ -201,3 +204,83 @@ def test_find_auxiliary_problems_lists_missing_keys() -> None:
     problems = find_auxiliary_problems({"capital_loss_limit_cents": 300000})
     assert any(p.startswith("niit") for p in problems)
     assert any(p.startswith("additional_medicare") for p in problems)
+
+
+# ---- HTTP gate (TPO-MSD2-R1-1): compute routes answer 409, never 500 ----
+#
+# The app-level exception handler in main.py maps TaxBracketConfigError to a
+# 409 whose JSON detail names the missing keys. These two tests drive REAL
+# routes (clients analysis, agents scan-book) over a stored partial override:
+# the tenant DB is a fake that answers the few reads each service performs
+# before it loads the bracket config, and resolve_bracket_set hands back the
+# partial row. No Postgres, no network.
+
+PARTIAL_AUX: dict[str, Any] = {"ltcg_brackets": FULL_AUX["ltcg_brackets"]}
+
+
+def _http_client(monkeypatch: pytest.MonkeyPatch, session: Any) -> TestClient:
+    env(monkeypatch)
+
+    async def _partial_resolve(*_args: Any, **_kwargs: Any) -> TaxBracketSet:
+        return _stored_set(dict(PARTIAL_AUX))
+
+    monkeypatch.setattr("app.services.analysis.resolve_bracket_set", _partial_resolve)
+    monkeypatch.setattr("app.services.book_scan.resolve_bracket_set", _partial_resolve)
+    app = create_app()
+
+    async def _override_tenant_db() -> Any:
+        yield session
+
+    app.dependency_overrides[get_tenant_db] = _override_tenant_db
+    return TestClient(app)
+
+
+class _AnalysisDb:
+    """Answers exactly the reads get_client_analysis performs before it loads
+    the bracket config; the config load is what must refuse with 409."""
+
+    async def get(self, model: Any, _pk: Any) -> Any:
+        if model is ClientTaxYear:
+            return SimpleNamespace(
+                client_id=uuid4(), tax_year=2026, filing_status="single"
+            )
+        return None
+
+    async def scalar(self, _stmt: Any) -> Any:
+        return SimpleNamespace(inputs={}, total_tax_cents=0, effective_rate="0.2")
+
+
+class _ScanDb:
+    """One (client, tax_year, snapshot) row for scan_book's opening query."""
+
+    async def execute(self, _stmt: Any) -> Any:
+        row = (
+            SimpleNamespace(id=uuid4(), display_name="Dana Example"),
+            SimpleNamespace(id=uuid4(), tax_year=2026, filing_status="single"),
+            SimpleNamespace(inputs={}, total_tax_cents=500000, effective_rate="0.2"),
+        )
+        return SimpleNamespace(all=lambda: [row])
+
+
+def test_analysis_route_returns_409_naming_missing_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _http_client(monkeypatch, _AnalysisDb())
+    resp = client.get(f"/api/v1/clients/tax-years/{uuid4()}/analysis", headers=AUTH)
+    assert resp.status_code == 409, resp.text
+    detail = resp.json()["detail"]
+    assert "niit" in detail
+    assert "additional_medicare" in detail
+    assert "capital_loss_limit_cents" in detail
+
+
+def test_scan_book_route_returns_409_naming_missing_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _http_client(monkeypatch, _ScanDb())
+    resp = client.get("/api/v1/agents/scan-book", headers=AUTH)
+    assert resp.status_code == 409, resp.text
+    detail = resp.json()["detail"]
+    assert "niit" in detail
+    assert "additional_medicare" in detail
+    assert "capital_loss_limit_cents" in detail
