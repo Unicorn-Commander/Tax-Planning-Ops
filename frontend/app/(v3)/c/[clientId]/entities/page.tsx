@@ -19,6 +19,7 @@
 //   map-diff / mode-switch re-run         — mode chips (sole-prop / S-corp / what-if C-corp)
 
 import { useEffect, useMemo, useState, useCallback } from "react";
+import { isAxiosError } from "axios";
 import api from "@/lib/api";
 import { centsToUSD, parseM1AdjustmentCents } from "@/lib/format";
 import { useClientOverview } from "@/components/client-overview";
@@ -123,6 +124,25 @@ function flowLabel(e: BusinessEntity): string {
     return `K-1 ${centsToUSD(e.amount_cents)}${gp}`;
   }
   return `Sched C ${centsToUSD(e.amount_cents)}`;
+}
+
+// TPO-MSD2-R1-3: a failed M-1 save must show WHY. The backend's 422 range
+// check answers with a pydantic detail array; other refusals carry a plain
+// string detail. Either belongs in the same m1Error inline slot the parser
+// uses, never silently swallowed.
+function m1SaveErrorText(err: unknown): string {
+  if (isAxiosError(err)) {
+    const detail: unknown = err.response?.data?.detail;
+    if (typeof detail === "string") return detail;
+    if (Array.isArray(detail)) {
+      const msgs = (detail as { msg?: string }[])
+        .map((item) => item?.msg ?? "invalid")
+        .join("; ");
+      if (msgs) return msgs;
+    }
+    return err.message;
+  }
+  return "could not save the adjustment";
 }
 
 /* The S-corp salary optimizer trace (live: POST /agents/.../optimize/scorp).
@@ -230,8 +250,10 @@ export default function EntitiesPage() {
           { book_to_tax_adjustment_cents: cents },
         );
         loadEntities();
-      } catch {
-        // ignore — surface-level feedback in the AO panel
+      } catch (err) {
+        // TPO-MSD2-R1-3: show the backend's refusal (its 422 range-check
+        // message) in the same inline error instead of ignoring it.
+        setM1Error((d) => ({ ...d, [entityId]: m1SaveErrorText(err) }));
       } finally {
         setSavingM1(null);
       }
