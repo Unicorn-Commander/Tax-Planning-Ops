@@ -19,7 +19,7 @@ itself, and a raw subject cannot be derived from it. Downgrade restores the
 change.
 
 Revision ID: 0027_erased_tombstone_select
-Revises: 0026_oauth_state_pkce
+Revises: 0027_strategist_memo_cache
 Create Date: 2026-12-13
 """
 
@@ -30,7 +30,7 @@ from collections.abc import Sequence
 from alembic import op
 
 revision: str = "0027_erased_tombstone_select"
-down_revision: str | None = "0026_oauth_state_pkce"
+down_revision: str | None = "0027_strategist_memo_cache"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
