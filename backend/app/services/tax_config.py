@@ -98,6 +98,14 @@ def find_auxiliary_problems(payload: dict[str, Any]) -> list[str]:
         problems.append("capital_loss_limit_cents")
     elif not _is_int(limit) or limit < 0:
         problems.append("capital_loss_limit_cents (must be a non-negative integer cents)")
+    ltcg = payload.get("ltcg_brackets")
+    if "ltcg_brackets" not in payload:
+        problems.append("ltcg_brackets")
+    elif not isinstance(ltcg, list) or not ltcg:
+        problems.append("ltcg_brackets (must be a non-empty list of rate rows)")
+    else:
+        for index, row in enumerate(ltcg):
+            _check_ltcg_row(row, f"ltcg_brackets[{index}]", problems)
     return problems
 
 
@@ -117,7 +125,7 @@ def _auxiliary_from_json(payload: dict[str, Any]) -> AuxiliaryConfig:
     medicare = payload["additional_medicare"]
     qbi = payload.get("qbi") or {}
     aux = AuxiliaryConfig(
-        ltcg_brackets=[RateBracket(**row) for row in payload.get("ltcg_brackets", [])],
+        ltcg_brackets=[RateBracket(**row) for row in payload["ltcg_brackets"]],
         niit_threshold_cents=int(niit["threshold_cents"]),
         niit_rate=Decimal(str(niit["rate"])),
         additional_medicare_threshold_cents=int(medicare["threshold_cents"]),

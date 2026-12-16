@@ -145,12 +145,16 @@ def test_put_refuses_wrong_types(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_complete_auxiliary_payload_validates() -> None:
     validate_auxiliary_schedules(dict(FULL_AUX))
-    # Numeric rate and a zero capital-loss limit are types/values that parse.
+    # Numeric rate and a zero capital-loss limit are types/values that parse;
+    # ltcg_brackets must be present and non-empty (empty = silent 0% LTCG).
     validate_auxiliary_schedules(
         {
             "niit": {"threshold_cents": 0, "rate": 0},
             "additional_medicare": {"threshold_cents": 0, "rate": 0},
             "capital_loss_limit_cents": 0,
+            "ltcg_brackets": [
+                {"lower_bound_cents": 0, "upper_bound_cents": None, "rate": 0}
+            ],
         }
     )
 
