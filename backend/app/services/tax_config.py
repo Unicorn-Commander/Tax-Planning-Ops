@@ -106,6 +106,12 @@ def find_auxiliary_problems(payload: dict[str, Any]) -> list[str]:
     else:
         for index, row in enumerate(ltcg):
             _check_ltcg_row(row, f"ltcg_brackets[{index}]", problems)
+    qbi = payload.get("qbi")
+    if qbi is not None:
+        if not isinstance(qbi, dict):
+            problems.append("qbi (must be a JSON object)")
+        elif qbi.get("limit_rate") is not None:
+            _check_rate(qbi["limit_rate"], "qbi.limit_rate", problems)
     return problems
 
 
