@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any, TypeGuard
 from uuid import UUID
@@ -38,6 +39,17 @@ def _check_rate(value: Any, path: str, problems: list[str]) -> None:
         problems.append(f"{path} (must be a finite rate between 0 and 1)")
 
 
+def _check_multiplier(value: Any, path: str, problems: list[str]) -> None:
+    """Safe-harbor factors are multipliers, not rates: 110% (1.1) is legal."""
+    try:
+        factor = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        problems.append(f"{path} (not a number)")
+        return
+    if not factor.is_finite() or factor < 0:
+        problems.append(f"{path} (must be a finite non-negative multiplier)")
+
+
 def _check_ltcg_row(row: Any, path: str, problems: list[str]) -> None:
     """Shape-check one ltcg_brackets entry so RateBracket(**row) cannot raise."""
     if not isinstance(row, dict):
@@ -69,7 +81,12 @@ def find_auxiliary_problems(payload: dict[str, Any]) -> list[str]:
     additional_medicare.{threshold_cents,rate}, capital_loss_limit_cents,
     ltcg_brackets (a NON-EMPTY list of well-formed {lower_bound_cents,
     upper_bound_cents, rate} rows; an empty list would tax LTCG and qualified
-    dividends at 0% in form1040.py instead of refusing).
+    dividends at 0% in form1040.py instead of refusing), qbi.limit_rate when
+    present, safe_harbor.{current_year_rate, prior_year_rate,
+    high_agi_prior_year_rate, high_agi_threshold_cents} and
+    quarterly_due_dates (exactly four ISO date strings): services/quarterly.py
+    indexes all of them, so a stored row without one must refuse to compute
+    instead of KeyErroring into a 500.
     Used by the write gate, the read gate and the read-only audit script.
     """
     if not isinstance(payload, dict):
@@ -112,6 +129,40 @@ def find_auxiliary_problems(payload: dict[str, Any]) -> list[str]:
             problems.append("qbi (must be a JSON object)")
         elif qbi.get("limit_rate") is not None:
             _check_rate(qbi["limit_rate"], "qbi.limit_rate", problems)
+    safe_harbor = payload.get("safe_harbor")
+    if safe_harbor is None:
+        problems.append("safe_harbor")
+    elif not isinstance(safe_harbor, dict):
+        problems.append("safe_harbor (must be a JSON object)")
+    else:
+        for name in ("current_year_rate", "prior_year_rate", "high_agi_prior_year_rate"):
+            path = f"safe_harbor.{name}"
+            if name not in safe_harbor:
+                problems.append(path)
+            else:
+                _check_multiplier(safe_harbor[name], path, problems)
+        threshold_path = "safe_harbor.high_agi_threshold_cents"
+        if "high_agi_threshold_cents" not in safe_harbor:
+            problems.append(threshold_path)
+        elif not _is_int(safe_harbor["high_agi_threshold_cents"]) or (
+            safe_harbor["high_agi_threshold_cents"] < 0
+        ):
+            problems.append(f"{threshold_path} (must be a non-negative integer cents)")
+    due_dates = payload.get("quarterly_due_dates")
+    if due_dates is None:
+        problems.append("quarterly_due_dates")
+    elif not isinstance(due_dates, list) or len(due_dates) != 4:
+        problems.append("quarterly_due_dates (must be a list of exactly 4 ISO dates)")
+    else:
+        for index, item in enumerate(due_dates):
+            path = f"quarterly_due_dates[{index}]"
+            if not isinstance(item, str):
+                problems.append(f"{path} (must be an ISO date string)")
+                continue
+            try:
+                date.fromisoformat(item)
+            except ValueError:
+                problems.append(f"{path} (not a valid ISO date)")
     return problems
 
 

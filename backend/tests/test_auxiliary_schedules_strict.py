@@ -48,6 +48,13 @@ FULL_AUX: dict[str, Any] = {
         {"lower_bound_cents": 0, "upper_bound_cents": 4835000, "rate": "0.0000"}
     ],
     "qbi": {"enabled": True, "limit_rate": "0.2000"},
+    "safe_harbor": {
+        "current_year_rate": "0.9000",
+        "prior_year_rate": "1.0000",
+        "high_agi_prior_year_rate": "1.1000",
+        "high_agi_threshold_cents": 15000000,
+    },
+    "quarterly_due_dates": ["2026-04-15", "2026-06-15", "2026-09-15", "2027-01-15"],
 }
 
 
@@ -155,6 +162,8 @@ def test_complete_auxiliary_payload_validates() -> None:
             "ltcg_brackets": [
                 {"lower_bound_cents": 0, "upper_bound_cents": None, "rate": 0}
             ],
+            "safe_harbor": dict(FULL_AUX["safe_harbor"]),
+            "quarterly_due_dates": list(FULL_AUX["quarterly_due_dates"]),
         }
     )
 
