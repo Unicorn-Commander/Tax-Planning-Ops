@@ -38,11 +38,38 @@ def _check_rate(value: Any, path: str, problems: list[str]) -> None:
         problems.append(f"{path} (must be a finite rate between 0 and 1)")
 
 
+def _check_ltcg_row(row: Any, path: str, problems: list[str]) -> None:
+    """Shape-check one ltcg_brackets entry so RateBracket(**row) cannot raise."""
+    if not isinstance(row, dict):
+        problems.append(f"{path} (must be a JSON object)")
+        return
+    lower_path = f"{path}.lower_bound_cents"
+    if "lower_bound_cents" not in row:
+        problems.append(lower_path)
+    elif not _is_int(row["lower_bound_cents"]) or row["lower_bound_cents"] < 0:
+        problems.append(f"{lower_path} (must be a non-negative integer cents)")
+    upper_path = f"{path}.upper_bound_cents"
+    if "upper_bound_cents" not in row:
+        problems.append(upper_path)
+    elif row["upper_bound_cents"] is not None and (
+        not _is_int(row["upper_bound_cents"]) or row["upper_bound_cents"] < 0
+    ):
+        problems.append(f"{upper_path} (must be null or a non-negative integer cents)")
+    rate_path = f"{path}.rate"
+    if "rate" not in row:
+        problems.append(rate_path)
+    else:
+        _check_rate(row["rate"], rate_path, problems)
+
+
 def find_auxiliary_problems(payload: dict[str, Any]) -> list[str]:
     """List every problem with one filing status's auxiliary_schedules block.
 
     Required keys (right types): niit.{threshold_cents,rate},
-    additional_medicare.{threshold_cents,rate}, capital_loss_limit_cents.
+    additional_medicare.{threshold_cents,rate}, capital_loss_limit_cents,
+    ltcg_brackets (a NON-EMPTY list of well-formed {lower_bound_cents,
+    upper_bound_cents, rate} rows; an empty list would tax LTCG and qualified
+    dividends at 0% in form1040.py instead of refusing).
     Used by the write gate, the read gate and the read-only audit script.
     """
     if not isinstance(payload, dict):
