@@ -24,6 +24,7 @@ from app.schemas.scenarios import (
     ScorpOptimizeOut,
 )
 from app.services.scenarios import emr_sweep, optimize_roth, optimize_scorp, recompute
+from app.services.tax_config import TaxBracketConfigError
 
 router = APIRouter(prefix="/agents", tags=["scenarios"])
 
@@ -46,6 +47,11 @@ async def post_scenario(
         )
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except TaxBracketConfigError:
+        # A ValueError subclass: without this the catch below turns a stored
+        # partial override into a 422 instead of the 409 the other compute
+        # routes give via the app-level handler in main.py.
+        raise
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
@@ -84,6 +90,8 @@ async def post_emr_sweep(
         )
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except TaxBracketConfigError:
+        raise
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
