@@ -44,6 +44,7 @@ from app.services.tax_config import (
 from tests.helpers.upload_harness import AUTH, env
 from tests.test_auxiliary_schedules_strict import _client, _put, _stored_set
 
+
 # What a COMPLETE auxiliary_schedules block must look like: exactly the keys
 # the 1040 engine and the quarterly service read (alembic 0002 seed shape).
 def _aux(**overrides: Any) -> dict[str, Any]:
