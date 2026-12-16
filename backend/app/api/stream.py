@@ -30,6 +30,7 @@ from app.integrations.llm import (
 )
 from app.schemas.auth import AuthContext
 from app.services.strategist_stream import sse_format, stream_strategist_run
+from app.services.tax_config import TaxBracketConfigError
 
 router = APIRouter(prefix="/agents", tags=["stream"])
 
@@ -77,11 +78,20 @@ async def post_strategist_stream(
     except LookupError as exc:
         await agen.aclose()
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    # TPO-MSD2-R1-1: a stored partial auxiliary_schedules override raises here
+    # (the bracket config loads before the first event). The response has not
+    # started yet, so let it reach the app-level handler and answer 409.
 
     async def body() -> AsyncIterator[str]:
         yield sse_format(first)
-        async for event in agen:
-            yield sse_format(event)
+        try:
+            async for event in agen:
+                yield sse_format(event)
+        except TaxBracketConfigError as exc:
+            # TPO-MSD2-R1-1: once the SSE body is open the status code can no
+            # longer change; a late configuration refusal becomes a terminal
+            # error event naming the missing keys, never a 500.
+            yield sse_format({"type": "error", "message": str(exc)})
 
     return StreamingResponse(
         body(),

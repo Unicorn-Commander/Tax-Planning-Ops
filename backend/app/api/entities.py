@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
+from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_user_bearer, require_scopes
@@ -125,6 +127,46 @@ async def sync_entity_accounting_ops(
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
 
+# JSON permits the literals NaN / Infinity / -Infinity; strict JSON does not.
+# FastAPI's default 422 handler echoes the rejected value back, and starlette
+# renders its responses with allow_nan=False, so a NaN that reaches the model
+# turns a "refused" answer into a 500. This dependency fails the request first
+# with a clean 422 that never echoes the value (TPO-MSD2-T2).
+_NON_JSON_LITERALS = ("NaN", "Infinity", "-Infinity")
+
+
+def _contains_non_json_literal(value: Any) -> bool:
+    if isinstance(value, float):
+        return value != value or value in (float("inf"), float("-inf"))
+    if isinstance(value, dict):
+        return any(_contains_non_json_literal(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_non_json_literal(item) for item in value)
+    return False
+
+
+async def reject_non_json_literals(request: Request) -> None:
+    body = await request.body()
+    if not body:
+        return
+    try:
+        parsed: Any = json.loads(body)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="request body is not valid JSON",
+        ) from exc
+    if _contains_non_json_literal(parsed):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "request body must be strict JSON: the literals "
+                + ", ".join(_NON_JSON_LITERALS)
+                + " are not accepted as money"
+            ),
+        )
+
+
 @router.post("/{tax_year_id}/business-entities/{entity_id}/book-to-tax-adjustment")
 async def set_entity_book_to_tax(
     tax_year_id: UUID,
@@ -132,6 +174,7 @@ async def set_entity_book_to_tax(
     payload: BookToTaxAdjustmentIn,
     ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
     db: AsyncSession = Depends(get_tenant_db),
+    _strict_json: None = Depends(reject_non_json_literals),
 ) -> dict[str, object]:
     """Set the net Schedule M-1 book-to-tax adjustment (book net income →
     corporate taxable income) on a C-corp entity — reconciles a synced book

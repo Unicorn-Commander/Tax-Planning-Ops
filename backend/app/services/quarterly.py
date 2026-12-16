@@ -11,7 +11,7 @@ from app.engines.quarterly import QuarterlyConfig, QuarterlyInput, compute_quart
 from app.models.tax_year import ClientTaxYear, QuarterlyRecord
 from app.schemas.quarterly import ComputeQuarterlyRequest
 from app.services.audit import append_audit_event
-from app.services.tax_config import resolve_bracket_set
+from app.services.tax_config import resolve_bracket_set, validate_auxiliary_schedules
 
 
 async def compute_quarterly_for_plan(
@@ -30,6 +30,11 @@ async def compute_quarterly_for_plan(
     )
     if bracket_set is None:
         raise LookupError("tax config not found")
+    # TPO56-R-F3: index-guard. This service reads safe_harbor.* and
+    # quarterly_due_dates straight out of the JSON column; without this gate a
+    # stored row missing one of them KeyErrors into a 500 instead of the 409
+    # every other compute route gives for a partial override.
+    validate_auxiliary_schedules(bracket_set.auxiliary_schedules)
     safe_harbor = (bracket_set.auxiliary_schedules.get("safe_harbor") or {})
     due_dates = bracket_set.auxiliary_schedules.get("quarterly_due_dates") or []
     result = compute_quarterly(
