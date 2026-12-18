@@ -4,9 +4,15 @@ the resolved statutory-deadline catalog entries."""
 from __future__ import annotations
 
 from datetime import date, datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
+
+# The contract's five states (ImplementationTask.status doc, the Plan surface
+# board). TPO-MA-2: status was a free string end-to-end; anything typed was
+# stored.
+TaskStatus = Literal["open", "in_progress", "done", "blocked", "dismissed"]
 
 
 class TaskCreateIn(BaseModel):
@@ -35,7 +41,7 @@ class TaskUpdateIn(BaseModel):
     amount_cents: int | None = None
     due_date: datetime | None = None
     statutory_key: str | None = None
-    status: str | None = None
+    status: TaskStatus | None = None
     sort_order: int | None = None
     evidence_blob_key: str | None = None
     note: str | None = None
