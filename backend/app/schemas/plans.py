@@ -45,15 +45,37 @@ class CreatePlanRequest(BaseModel):
     target_tax_year: int
 
 
+def _is_strict_cents(value: Any) -> bool:
+    # bool is a subclass of int: True would "add one cent" silently, and
+    # int(1999.99) truncates while the snapshot and audit keep the original
+    # value (review 5719 P2-2 / 5720 P2: a money audit disagreeing with the
+    # calculation). Only a real int passes.
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 class UpdateAssumptionsRequest(BaseModel):
     assumptions: dict[str, Any]
 
     @field_validator("assumptions")
     @classmethod
-    def _keys_must_be_engine_fields(cls, value: dict[str, Any]) -> dict[str, Any]:
+    def _keys_and_values_must_be_engine_types(
+        cls, value: dict[str, Any]
+    ) -> dict[str, Any]:
         unknown = sorted(set(value) - ALLOWED_ASSUMPTION_KEYS)
         if unknown:
             raise ValueError("unknown assumption key(s): " + ", ".join(unknown))
+        bad = sorted(
+            key
+            for key, val in value.items()
+            if not (
+                _is_strict_cents(val)
+                or (val is None and key in NULLABLE_INT_ASSUMPTION_KEYS)
+            )
+        )
+        if bad:
+            raise ValueError(
+                "assumption value(s) must be integer cents: " + ", ".join(bad)
+            )
         return value
 
 
