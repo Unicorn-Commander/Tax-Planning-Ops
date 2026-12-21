@@ -35,6 +35,43 @@ MCP_RESOURCE_DOCUMENTATION = "https://unicorncommander.ai/platform/bring-your-ow
 # carries this app's audience + uc_uid. App/PAT scopes (taxplan:*) are not
 # OAuth scopes: advertising them makes DCR registration fail (403).
 MCP_SCOPES = ("openid", "profile", "email", "offline_access", "mcp")
+# TPO-OA1-OWN-SCOPE-1: this app's own realm scope (carries only the
+# tax-planning-ops audience mapper plus uc_uid and entitlements), so a
+# sign-in token asked for one app no longer names all seven apps in `aud`.
+MCP_OWN_SCOPE = "mcp-tax-planning-ops"
+MCP_OWN_SCOPE_MODES = ("off", "log", "enforce")
+_unknown_scope_mode_logged = False
+
+
+def mcp_own_scope_mode(settings: Settings | None = None) -> str:
+    """TPO-OA1-OWN-SCOPE-1 mode, read at call time. Unknown = log, warned once."""
+    global _unknown_scope_mode_logged
+    resolved = settings if settings is not None else get_settings()
+    raw = str(resolved.TPO_MCP_OWN_SCOPE_MODE or "").strip().lower()
+    if raw in MCP_OWN_SCOPE_MODES:
+        return raw
+    if not _unknown_scope_mode_logged:
+        _unknown_scope_mode_logged = True
+        logger.warning(
+            "TPO_MCP_OWN_SCOPE_MODE=%r is not one of %s; using log "
+            "(TPO-OA1-OWN-SCOPE-1)",
+            raw,
+            "|".join(MCP_OWN_SCOPE_MODES),
+        )
+    return "log"
+
+
+def mcp_scopes_supported(mode: str) -> list[str]:
+    """scopes_supported per mode (TPO-OA1-OWN-SCOPE-1). log keeps `mcp` so
+    already-connected clients keep working; enforce advertises only the own
+    scope; off serves today's document unchanged."""
+    if mode == "off":
+        return list(MCP_SCOPES)
+    scopes = ["openid", "profile", "email", "offline_access", MCP_OWN_SCOPE]
+    if mode == "log":
+        scopes.append("mcp")
+    return scopes
+
 
 router = APIRouter(tags=["oauth-discovery"])
 
@@ -119,7 +156,7 @@ def metadata_document(request: Request | None = None) -> dict[str, object]:
         "resource": canonical_mcp_url(request),
         "authorization_servers": [issuer] if issuer else [],
         "bearer_methods_supported": ["header"],
-        "scopes_supported": list(MCP_SCOPES),
+        "scopes_supported": mcp_scopes_supported(mcp_own_scope_mode()),
         "resource_name": "Tax-Planning-Ops MCP",
         "resource_documentation": MCP_RESOURCE_DOCUMENTATION,
     }
@@ -138,14 +175,27 @@ def metadata_response(request: Request | None = None) -> JSONResponse:
     return JSONResponse(metadata_document(request), headers=_prm_headers())
 
 
-def mcp_www_authenticate(request: Request, *, token_present: bool) -> str:
-    """Challenge for an MCP 401. The value never includes the bearer token."""
+def mcp_www_authenticate(
+    request: Request,
+    *,
+    token_present: bool,
+    error: str | None = None,
+    scope: str | None = None,
+) -> str:
+    """Challenge for an MCP 401. The value never includes the bearer token.
+
+    ``error``/``scope`` override the default ``invalid_token`` marking
+    (TPO-OA1-OWN-SCOPE-1 sends ``insufficient_scope`` plus the own scope)."""
     challenge = (
         f'Bearer realm="{MCP_REALM}", '
         f'resource_metadata="{protected_resource_metadata_url(request)}"'
     )
-    if token_present:
+    if error:
+        challenge += f', error="{error}"'
+    elif token_present:
         challenge += ', error="invalid_token"'
+    if scope:
+        challenge += f', scope="{scope}"'
     return challenge
 
 
@@ -305,6 +355,7 @@ async def protected_resource_metadata_mcp_slash() -> RedirectResponse:
 
 __all__ = (
     "MCPPathCORSMiddleware",
+    "MCP_OWN_SCOPE",
     "MCP_PATH",
     "MCP_REALM",
     "PRM_MCP_PATH",
@@ -312,6 +363,8 @@ __all__ = (
     "bearer_token_present",
     "canonical_mcp_url",
     "is_mcp_path",
+    "mcp_own_scope_mode",
+    "mcp_scopes_supported",
     "log_public_origin_config",
     "mcp_www_authenticate",
     "metadata_document",

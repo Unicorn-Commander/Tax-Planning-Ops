@@ -63,6 +63,11 @@ class Settings(BaseSettings):
     # Browser origins allowed on /api/v1/mcp, added to CORS_ORIGINS and
     # FRONTEND_URL. Comma-separated.
     MCP_ALLOWED_ORIGINS: Annotated[list[str], NoDecode] = []
+    # TPO-OA1-OWN-SCOPE-1: how the MCP door and the protected-resource metadata
+    # treat Tax-Planning-Ops' own realm scope `mcp-tax-planning-ops` on sign-in
+    # tokens: off | log | enforce. Default log (accept + one INFO line per
+    # request); unknown values read as log (warned once). Read at call time.
+    TPO_MCP_OWN_SCOPE_MODE: str = "log"
     JWKS_CACHE_TTL_SECONDS: int = 300
     JWT_ALLOWED_ALGORITHMS: list[str] = ["RS256"]
 

@@ -192,8 +192,16 @@ def test_prm_documents_are_public_and_ring_aware(monkeypatch: pytest.MonkeyPatch
         }
         assert body["resource"] == f"{PUBLIC}/api/v1/mcp"
         assert body["authorization_servers"] == [ISSUER]
-        # Clients request exactly these; Keycloak's DCR policy refuses any other scope, and `mcp` carries the audience.
-        assert body["scopes_supported"] == ["openid", "profile", "email", "offline_access", "mcp"]
+        # Default mode log (TPO-OA1-OWN-SCOPE-1): the own scope is advertised
+        # and `mcp` stays so already-connected clients keep working.
+        assert body["scopes_supported"] == [
+            "openid",
+            "profile",
+            "email",
+            "offline_access",
+            "mcp-tax-planning-ops",
+            "mcp",
+        ]
         assert "fictional-rejected" not in response.text
 
     dogfood = _app(
