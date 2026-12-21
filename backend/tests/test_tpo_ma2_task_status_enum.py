@@ -6,10 +6,15 @@ validation and was stored on the contract row. It is now the five-state enum
 
 No database, no network: the tenant DB dependency is a fake whose ``get``
 answers None, so a request that passes body validation reaches the service
-and answers 404 — that is the "accepted" signal here.
+and answers 404 - that is the "accepted" signal here. The null-status tests
+use a fake whose ``get`` answers with an EXISTING task row: an explicit
+``null`` must be refused at the door (422), not written to the non-null
+column (models/implementation.py:51), which was an IntegrityError and a 500.
 """
 from __future__ import annotations
 
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -64,11 +69,79 @@ def test_each_enum_status_passes_body_validation(
     assert resp.status_code == 404, resp.text
 
 
-def test_explicit_null_status_still_passes(
+def _existing_task() -> SimpleNamespace:
+    """A stored contract row (all TaskOut fields) for the service to edit."""
+    now = datetime.now(UTC)
+    return SimpleNamespace(
+        id=uuid4(),
+        client_tax_year_id=uuid4(),
+        client_strategy_id=None,
+        title="Open the SEP",
+        owner="advisor",
+        amount_cents=5000,
+        due_date=None,
+        statutory_key=None,
+        status="open",
+        evidence_blob_key=None,
+        evidence_uploaded_at=None,
+        sort_order=0,
+        note=None,
+        created_at=now,
+        updated_at=now,
+        deleted_at=None,
+    )
+
+
+class _ExistingTaskDb:
+    """Every lookup answers with the same existing row; flush/refresh no-ops."""
+
+    def __init__(self) -> None:
+        self.row = _existing_task()
+
+    async def get(self, _model: Any, _pk: Any) -> Any:
+        return self.row
+
+    async def flush(self) -> None:
+        return None
+
+    async def refresh(self, _obj: Any) -> None:
+        return None
+
+
+def _client_with_task(monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, _ExistingTaskDb]:
+    env(monkeypatch)
+    app = create_app()
+    db = _ExistingTaskDb()
+
+    async def _override_tenant_db() -> Any:
+        yield db
+
+    app.dependency_overrides[tasks_api.get_tenant_db] = _override_tenant_db
+    return TestClient(app, raise_server_exceptions=False), db
+
+
+def test_explicit_null_status_refused_with_422_on_existing_task(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    client = _client(monkeypatch)
+    # The status column is non-null (models/implementation.py:51): writing
+    # null was an IntegrityError and a 500. Omit the field to leave the
+    # status alone; an explicit null is a 422 at the door.
+    client, db = _client_with_task(monkeypatch)
     resp = client.patch(
-        f"/api/v1/tasks/{uuid4()}", headers=AUTH, json={"status": None}
+        f"/api/v1/tasks/{db.row.id}", headers=AUTH, json={"status": None}
     )
-    assert resp.status_code == 404, resp.text
+    assert resp.status_code == 422, resp.text
+    assert "status" in str(resp.json()["detail"])
+    assert db.row.status == "open"
+
+
+def test_partial_patch_without_status_still_updates_existing_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, db = _client_with_task(monkeypatch)
+    resp = client.patch(
+        f"/api/v1/tasks/{db.row.id}", headers=AUTH, json={"title": "Renamed"}
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["title"] == "Renamed"
+    assert resp.json()["status"] == "open"
