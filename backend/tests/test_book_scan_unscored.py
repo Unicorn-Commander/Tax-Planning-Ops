@@ -91,6 +91,12 @@ async def test_unscored_snapshot_sorts_last_with_zero_score_and_reason(
     assert isinstance(bob["opportunity_error"], str) and bob["opportunity_error"]
     assert bob["top_opportunities"] == []
 
+    # Kit F454 T3: the UI-visible reason is plain staff language, never a raw
+    # exception class name; the class belongs in the WARNING log line only.
+    assert bob["opportunity_error"] == "snapshot could not be scored"
+    for class_name in ("TypeError", "ValueError", "KeyError", "ValidationError"):
+        assert class_name not in bob["opportunity_error"]
+
     scored = rows[:-1]
     assert all(r["opportunity_scored"] is True for r in scored)
     assert all(r["opportunity_error"] is None for r in scored)
@@ -101,6 +107,8 @@ async def test_unscored_snapshot_sorts_last_with_zero_score_and_reason(
         if rec.levelno == logging.WARNING and str(db.bob[0].id) in rec.getMessage()
     ]
     assert warnings, "the snapshot error must be logged at WARNING naming the client id"
+    # The exception class stays in the log: it names what really broke.
+    assert "ValidationError" in warnings[0].getMessage()
 
 
 async def test_missing_bracket_config_also_sorts_last_and_logs(

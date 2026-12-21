@@ -19,7 +19,7 @@ const ROW = {
   client_id: "c1",
   client_name: "Bob Example",
   opportunity_scored: false,
-  opportunity_error: "snapshot could not be re-evaluated (ValidationError)",
+  opportunity_error: "snapshot could not be scored",
 };
 
 test("TPO-SWALLOW-BOOKSCAN-1: an unscored row gets the 'Not scored: <reason>' label", () => {
@@ -45,7 +45,7 @@ test("TPO-SWALLOW-BOOKSCAN-1: a scored row (or a missing row) gets no label", ()
 test("TPO-SWALLOW-BOOKSCAN-1 render: an unscored row shows visible 'Not scored' text", () => {
   const html = renderToStaticMarkup(createElement(ScanUnscoredMark, { row: ROW }));
   assert.match(html, /^<span/);
-  assert.ok(html.includes(`${NOT_SCORED_PREFIX} snapshot could not be re-evaluated`));
+  assert.ok(html.includes(`${NOT_SCORED_PREFIX} snapshot could not be scored`));
   assert.ok(html.includes("</span>"));
 });
 

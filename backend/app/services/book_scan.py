@@ -53,6 +53,7 @@ async def scan_book(db: AsyncSession, workspace_id: UUID, limit: int = 25) -> li
         opportunity_score = 0
         scored = False
         score_error: str | None = None
+        score_detail: str | None = None
         key = (tax_year.tax_year, tax_year.filing_status)
         if key not in config_cache:
             bracket_set = await resolve_bracket_set(
@@ -81,17 +82,21 @@ async def scan_book(db: AsyncSession, workspace_id: UUID, limit: int = 25) -> li
             except (TypeError, ValueError, KeyError) as exc:
                 scored = False
                 opportunity_score = 0
-                score_error = f"snapshot could not be re-evaluated ({type(exc).__name__})"
+                # Staff sees a plain reason (Kit F454 T3); the exception class
+                # belongs in the log line below, not in UI text.
+                score_error = "snapshot could not be scored"
+                score_detail = type(exc).__name__
         else:
             score_error = (
                 f"no bracket config for TY {tax_year.tax_year} {tax_year.filing_status}"
             )
         if score_error is not None:
             logger.warning(
-                "scan-book: client %s (tax year %s) not scored: %s",
+                "scan-book: client %s (tax year %s) not scored: %s%s",
                 client.id,
                 tax_year.id,
                 score_error,
+                f" ({score_detail})" if score_detail else "",
             )
 
         rows.append(
