@@ -7,10 +7,19 @@ import {
 } from "lucide-react";
 import api from "@/lib/api";
 import { centsToUSD, percent } from "@/lib/format";
+import { notScoredLabel } from "@/lib/scan-unscored";
 import { Card, CardHeader, Stat, Meter, Skeleton, PageHeader, Button, Disclaimer } from "@/components/ui";
 
 interface Client { id: string; display_name: string; filing_status_default: string; primary_state: string | null; status: string }
-interface ScanRow { client_id: string; client_name: string; tax_year: number; total_tax_cents: number; effective_rate: string }
+interface ScanRow {
+  client_id: string;
+  client_name: string;
+  tax_year: number;
+  total_tax_cents: number;
+  effective_rate: string;
+  opportunity_scored?: boolean | null;
+  opportunity_error?: string | null;
+}
 
 const Q_DATES = ["Apr 15, 2026", "Jun 15, 2026", "Sep 15, 2026", "Jan 15, 2027"];
 
@@ -81,6 +90,9 @@ export default function DashboardPage() {
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-[14px] font-medium text-ink">{r.client_name}</div>
+                    {notScoredLabel(r) ? (
+                      <div className="mt-0.5 text-[11px] text-negative">{notScoredLabel(r)}</div>
+                    ) : null}
                     <div className="mt-1 flex items-center gap-2">
                       <Meter value={Number(r.effective_rate)} tone="warning" />
                       <span className="shrink-0 text-[11.5px] text-muted tabular">{percent(r.effective_rate)} eff</span>

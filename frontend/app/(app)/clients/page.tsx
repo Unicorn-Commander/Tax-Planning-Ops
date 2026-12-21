@@ -5,11 +5,19 @@ import { useRouter } from "next/navigation";
 import { Search, Plus, X, ArrowUpRight } from "lucide-react";
 import api from "@/lib/api";
 import { centsToUSD, percent } from "@/lib/format";
+import { notScoredLabel } from "@/lib/scan-unscored";
 import { useAction } from "@/lib/useAction";
 import { Card, Badge, Input, Field, Button, Skeleton, EmptyState, PageHeader } from "@/components/ui";
 
 interface Client { id: string; display_name: string; filing_status_default: string; primary_state: string | null; status: string }
-interface ScanRow { client_id: string; tax_year: number; total_tax_cents: number; effective_rate: string }
+interface ScanRow {
+  client_id: string;
+  tax_year: number;
+  total_tax_cents: number;
+  effective_rate: string;
+  opportunity_scored?: boolean | null;
+  opportunity_error?: string | null;
+}
 
 const FILING = [
   { v: "single", l: "Single" }, { v: "mfj", l: "Married filing jointly" },
@@ -93,6 +101,7 @@ export default function ClientsPage() {
             </div>
             {filtered.map((c) => {
               const row = taxByClient.get(c.id);
+              const notScored = notScoredLabel(row);
               return (
                 <button
                   key={c.id}
@@ -103,7 +112,10 @@ export default function ClientsPage() {
                     <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-primary-soft to-[#e7e9ff] text-[12.5px] font-semibold text-primary-strong">
                       {initials(c.display_name)}
                     </span>
-                    <span className="truncate text-[14px] font-medium text-ink">{c.display_name}</span>
+                    <span className="min-w-0">
+                      <span className="block truncate text-[14px] font-medium text-ink">{c.display_name}</span>
+                      {notScored ? <span className="block text-[11px] font-normal text-negative">{notScored}</span> : null}
+                    </span>
                   </div>
                   <div><Badge tone="neutral">{FILING_SHORT[c.filing_status_default] ?? c.filing_status_default}</Badge></div>
                   <div className="text-[13px] text-ink-2">{c.primary_state ?? "—"}</div>

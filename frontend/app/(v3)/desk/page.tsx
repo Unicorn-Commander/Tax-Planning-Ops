@@ -21,6 +21,7 @@ import { Fragment, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import api from "@/lib/api";
 import { deskHeadline } from "@/lib/load-errors";
+import { notScoredLabel } from "@/lib/scan-unscored";
 import { pickBracketSet } from "@/lib/brackets";
 import { DevOnly } from "@/components/dev-only";
 import { centsToUSD } from "@/lib/format";
@@ -45,7 +46,12 @@ function relTime(iso: string): string {
 }
 
 /* ---- live shapes (same as Book/Season) ---- */
-interface ScanRow { client_id: string; client_name: string }
+interface ScanRow {
+  client_id: string;
+  client_name: string;
+  opportunity_scored?: boolean | null;
+  opportunity_error?: string | null;
+}
 interface ClientRow { id: string; display_name: string; filing_status_default: string; primary_state: string | null; status: string }
 interface Snapshot { taxable_income_cents: number; total_tax_cents: number; marginal_rate: string }
 interface YearRow { id: string; tax_year: number; role: string; filing_status: string; finalized_at: string | null; snapshot: Snapshot | null }
@@ -120,6 +126,9 @@ export default function DeskPage() {
   const [clients, setClients] = useState<ClientRow[] | null>(null);
   const [clientsFailed, setClientsFailed] = useState(false);
   const [scanOrder, setScanOrder] = useState<string[] | null>(null);
+  // TPO-SWALLOW-BOOKSCAN-1: client_id -> "Not scored: <reason>" for rows the
+  // backend could not score; rendered on the pulse row so the rank says so.
+  const [scanUnscored, setScanUnscored] = useState<Record<string, string>>({});
   const [overviews, setOverviews] = useState<Record<string, Overview>>({});
   const [sets, setSets] = useState<BracketSet[]>([]);
   const [pendingMemos, setPendingMemos] = useState<PendingMemo[]>([]);
@@ -142,8 +151,14 @@ export default function DeskPage() {
     // keep scan-book's savings ranking (do NOT re-sort by total_tax — spec §11)
     api.get("/agents/scan-book").then((r) => {
       const rows: ScanRow[] = Array.isArray(r.data) ? r.data : (r.data?.results ?? r.data?.clients ?? []);
+      const labels: Record<string, string> = {};
+      for (const row of rows) {
+        const label = notScoredLabel(row);
+        if (label && row.client_id) labels[row.client_id] = label;
+      }
+      setScanUnscored(labels);
       setScanOrder(rows.map((x) => x.client_id).filter(Boolean));
-    }).catch(() => setScanOrder([]));
+    }).catch(() => { setScanOrder([]); setScanUnscored({}); });
   }, []);
   useEffect(() => {
     if (!clients) return;
@@ -367,6 +382,7 @@ export default function DeskPage() {
                   <div>
                     <div className="text-[14px] font-semibold tracking-[-0.01em] text-[var(--g-ink)]">{c.display_name}</div>
                     <div className="mt-0.5 font-mono text-[11px] text-[var(--g-ink-3)]">{c.filing_status_default}{c.primary_state ? ` · ${c.primary_state}` : ""}{snap ? ` · ${(Number(snap.marginal_rate) * 100).toFixed(0)}% marginal` : ""}</div>
+                    {scanUnscored[c.id] ? <div className="mt-0.5 font-mono text-[10px] text-[var(--cost)]">{scanUnscored[c.id]}</div> : null}
                   </div>
                   <div>{segs.length > 0 && snap ? <PositionInstrument variant="micro" segments={segs} incomeCents={snap.taxable_income_cents} /> : <span className="font-mono text-[10px] text-[var(--g-ink-3)]">{ov ? "no baseline" : "…"}</span>}</div>
                   <div className="text-right">
