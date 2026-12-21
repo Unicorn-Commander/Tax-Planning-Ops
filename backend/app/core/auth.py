@@ -12,12 +12,18 @@ from fastapi import HTTPException, Request, status
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse, Response
 
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.core.request_context import current_door, normalize_door
 from app.db.session import async_session_maker
 from app.integrations.control_plane import EntitlementUnansweredError, tax_ops_org
 from app.integrations.keycloak import KeycloakVerifier
-from app.oauth_discovery import bearer_token_present, is_mcp_path, mcp_www_authenticate
+from app.oauth_discovery import (
+    MCP_OWN_SCOPE,
+    bearer_token_present,
+    is_mcp_path,
+    mcp_own_scope_mode,
+    mcp_www_authenticate,
+)
 from app.schemas.auth import MEMBERSHIP_INACTIVE_DETAIL, AuthContext
 from app.security.pat import (
     find_active_pat_by_token,
@@ -97,6 +103,20 @@ class SelfServeMachineHTTPException(HTTPException):
     def __init__(self, detail: str, onboarding_url: str) -> None:
         super().__init__(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
         self.onboarding_url = onboarding_url
+
+
+class McpOwnScopeHTTPException(HTTPException):
+    """401 for a sign-in token without ``mcp-tax-planning-ops`` at the MCP door
+    in enforce mode (TPO-OA1-OWN-SCOPE-1). The middleware turns these two
+    attributes into ``error=\"insufficient_scope\"`` plus ``scope=`` on the
+    same WWW-Authenticate challenge the door already sends for a bad audience."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="insufficient scope"
+        )
+        self.challenge_error = "insufficient_scope"
+        self.challenge_scope = MCP_OWN_SCOPE
 
 
 def _scopes_from_claims(claims: dict[str, Any]) -> set[str]:
@@ -348,6 +368,39 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
             status_code=status.HTTP_403_FORBIDDEN, detail=NOT_ENTITLED_DETAIL
         )
 
+    def _check_mcp_own_scope(self, request: Request, claims: dict[str, Any]) -> None:
+        """TPO-OA1-OWN-SCOPE-1: the MCP door, realm (Keycloak) sign-in tokens
+        only: the space-separated ``scope`` claim must contain the app's own
+        ``mcp-tax-planning-ops``. Mode log: a token without it is logged once
+        per request at INFO with the client id (azp) only — never the token —
+        and accepted exactly as today. Mode enforce: refused with the door's
+        401 challenge, error=insufficient_scope, scope=mcp-tax-planning-ops.
+        Service/M2M principals take no part (they carry no OAuth scope claim
+        for this check), PAT callers never reach here (separate branch), and
+        every non-MCP route is untouched. The verifier's audience check is
+        separate and unchanged."""
+        if not is_mcp_path(request.url.path):
+            return
+        settings = get_settings()
+        if settings.STANDALONE_MODE:
+            return
+        mode = mcp_own_scope_mode(settings)
+        if mode == "off":
+            return
+        if not caller_is_user_principal(claims, settings):
+            return
+        scopes = set(str(claims.get("scope", "")).split())
+        if MCP_OWN_SCOPE in scopes:
+            return
+        if mode == "enforce":
+            raise McpOwnScopeHTTPException()
+        logger.info(
+            "mcp-own-scope: sign-in token without %s at the MCP door: azp=%s "
+            "(mode=log, accepted; TPO-OA1-OWN-SCOPE-1)",
+            MCP_OWN_SCOPE,
+            claims.get("azp"),
+        )
+
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         # Stamp which door this request came through (GUI / Console / MCP / API)
         # so audit events carry it as provenance and door-usage stats can count it.
@@ -438,6 +491,7 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
                 claims = await self.verifier.verify(token)
                 user_bearer = token
                 pat_scope = None
+                self._check_mcp_own_scope(request, claims)
             # TPO-MACH-1: the self-serve flow (a token with NO workspace
             # claim — `derived is not None`) provisions a tenant for the
             # caller: a uuid5(sub) workspace plus an owner membership, and
@@ -601,6 +655,8 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
                         "WWW-Authenticate": mcp_www_authenticate(
                             request,
                             token_present=bearer_token_present(request.headers),
+                            error=getattr(exc, "challenge_error", None),
+                            scope=getattr(exc, "challenge_scope", None),
                         )
                     }
                 else:
