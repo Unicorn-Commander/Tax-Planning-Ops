@@ -1,20 +1,42 @@
 from __future__ import annotations
 
-from typing import Any
+from types import UnionType
+from typing import Any, Union, get_args, get_origin
 from uuid import UUID
 
 from pydantic import BaseModel, field_validator
 
 from app.engines.form1040 import Form1040Inputs
 
+
+def _is_int_field(annotation: Any) -> bool:
+    """True for an integer (cents) engine field, optional or not."""
+    if annotation is int:
+        return True
+    if get_origin(annotation) in (Union, UnionType):
+        return {a for a in get_args(annotation) if a is not type(None)} == {int}
+    return False
+
+
 # TPO-MA-3: the only keys the projection engine understands. Assumptions are
 # merged into the snapshot inputs and persisted verbatim (services/plans.py),
-# so anything outside the engine's fields — and their *_delta_cents delta
-# forms — is refused at the door instead of round-tripping into the snapshot
-# JSONB.
-_ENGINE_INPUT_KEYS = frozenset(Form1040Inputs.model_fields)
-ALLOWED_ASSUMPTION_KEYS: frozenset[str] = _ENGINE_INPUT_KEYS | frozenset(
-    f"{key}_delta_cents" for key in _ENGINE_INPUT_KEYS
+# so anything outside this set is refused at the door instead of round-tripping
+# into the snapshot JSONB. T1 (review 5719/5720): filing_status is OWNED BY THE
+# PLAN YEAR - the bracket set resolves from plan_year.filing_status
+# (services/plans.py) and the engine rejects a conflicting input
+# (engines/form1040.py) - so both it and its *_delta_cents form are excluded,
+# and *_delta_cents is built only for integer cents fields (a delta of
+# int("single") was a 500).
+_INT_INPUT_KEYS = frozenset(
+    name for name, f in Form1040Inputs.model_fields.items() if _is_int_field(f.annotation)
+)
+NULLABLE_INT_ASSUMPTION_KEYS: frozenset[str] = frozenset(
+    name
+    for name, f in Form1040Inputs.model_fields.items()
+    if _is_int_field(f.annotation) and get_origin(f.annotation) in (Union, UnionType)
+)
+ALLOWED_ASSUMPTION_KEYS: frozenset[str] = _INT_INPUT_KEYS | frozenset(
+    f"{key}_delta_cents" for key in _INT_INPUT_KEYS
 )
 
 

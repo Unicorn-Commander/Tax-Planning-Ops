@@ -3,8 +3,10 @@
 The assumptions dict was free-form: services/plans.py merged it into the
 snapshot inputs and persisted it verbatim, so arbitrary keys ("bogus") landed
 in the TaxSituationSnapshot JSONB and in the audit payload. The request schema
-now allowlists the projection engine's fields (Form1040Inputs) plus their
-*_delta_cents delta forms; anything else is a 422 before anything persists.
+now allowlists the projection engine's integer fields (Form1040Inputs) plus
+their *_delta_cents delta forms; anything else is a 422 before anything
+persists. Filing status is owned by the plan year, so both it and its delta
+form are refused too (they could only ever fail later with a 500).
 
 No database, no network: the tenant DB dependency is a fake whose ``get``
 answers None, so a request that passes body validation reaches the service
@@ -79,12 +81,44 @@ def test_engine_key_and_delta_form_pass_body_validation(
     assert resp.status_code == 404, resp.text
 
 
+def test_filing_status_absolute_refused_with_422(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Filing status is owned by the plan year: the bracket set resolves from
+    # plan_year.filing_status (services/plans.py) and the engine raises on a
+    # mismatched input (engines/form1040.py:183), so an absolute status in the
+    # body can only ever 500. It must be refused at the door.
+    client = _client(monkeypatch)
+    resp = _patch(client, {"filing_status": "mfj"})
+    assert resp.status_code == 422, resp.text
+    assert "filing_status" in str(resp.json()["detail"])
+
+
+def test_filing_status_delta_refused_with_422(monkeypatch: pytest.MonkeyPatch) -> None:
+    # int("single") in _merge_assumptions (services/plans.py:68) was a 500.
+    client = _client(monkeypatch)
+    resp = _patch(client, {"filing_status_delta_cents": 5})
+    assert resp.status_code == 422, resp.text
+    assert "filing_status_delta_cents" in str(resp.json()["detail"])
+
+
 def test_allowlist_tracks_engine_fields() -> None:
-    # Guard the allowlist against engine drift: every Form1040Inputs field
-    # and its *_delta_cents form must be admissible. (Imported here so the
-    # bug tests above still run — and fail — on a pre-fix tree.)
+    # Guard the allowlist against engine drift: every INTEGER engine field and
+    # its *_delta_cents form must be admissible; non-integer fields (there is
+    # only one today: filing_status, owned by the plan) must be refused in
+    # both forms. (Imported here so the bug tests above still run — and fail —
+    # on a pre-fix tree.)
+    from typing import get_args
+
     from app.schemas.plans import ALLOWED_ASSUMPTION_KEYS
 
-    for field in Form1040Inputs.model_fields:
-        assert field in ALLOWED_ASSUMPTION_KEYS
-        assert f"{field}_delta_cents" in ALLOWED_ASSUMPTION_KEYS
+    def _is_int(annotation: Any) -> bool:
+        return annotation is int or {a for a in get_args(annotation) if a is not type(None)} == {
+            int
+        }
+
+    for name, field in Form1040Inputs.model_fields.items():
+        if _is_int(field.annotation):
+            assert name in ALLOWED_ASSUMPTION_KEYS
+            assert f"{name}_delta_cents" in ALLOWED_ASSUMPTION_KEYS
+        else:
+            assert name not in ALLOWED_ASSUMPTION_KEYS
+            assert f"{name}_delta_cents" not in ALLOWED_ASSUMPTION_KEYS
