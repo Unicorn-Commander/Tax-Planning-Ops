@@ -47,3 +47,14 @@ export function ScanUnscoredMark({
   if (!text) return null;
   return createElement("span", { className }, text);
 }
+
+/** Order scan rows the way the backend returns them — scored rows first, in
+ *  the scan order, unscored rows last. Stable: pages that re-sort for display
+ *  must never lift an unscored row above a scored one (dashboard once sorted
+ *  by total tax, which put an unscorable high-tax file on top). */
+export function rankScanRows<T extends ScanScoreFields>(rows: readonly T[]): T[] {
+  return [...rows].sort(
+    (a, b) =>
+      (a.opportunity_scored === false ? 1 : 0) - (b.opportunity_scored === false ? 1 : 0)
+  );
+}

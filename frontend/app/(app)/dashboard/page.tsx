@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 import api from "@/lib/api";
 import { centsToUSD, percent } from "@/lib/format";
-import { notScoredLabel, ScanUnscoredMark } from "@/lib/scan-unscored";
+import { notScoredLabel, rankScanRows, ScanUnscoredMark } from "@/lib/scan-unscored";
 import { Card, CardHeader, Stat, Meter, Skeleton, PageHeader, Button, Disclaimer } from "@/components/ui";
 
 interface Client { id: string; display_name: string; filing_status_default: string; primary_state: string | null; status: string }
@@ -38,7 +38,10 @@ export default function DashboardPage() {
   const plans = useMemo(() => new Set((scan ?? []).filter((r) => r.tax_year === 2026).map((r) => r.client_id)), [scan]);
   const totalTax = base.reduce((s, r) => s + r.total_tax_cents, 0);
   const avgEff = base.length ? base.reduce((s, r) => s + Number(r.effective_rate), 0) / base.length : 0;
-  const opportunities = useMemo(() => [...base].sort((a, b) => b.total_tax_cents - a.total_tax_cents).slice(0, 6), [base]);
+  // TPO-SWALLOW-BOOKSCAN-1 T2 (Kit F454): keep the scan-book order the backend
+  // returns (scored first by opportunity, unscored last); sorting by total tax
+  // here lifted unscorable high-tax rows to the top of the list.
+  const opportunities = useMemo(() => rankScanRows(base).slice(0, 6), [base]);
   const loading = clients === null || scan === null;
 
   return (
@@ -70,7 +73,7 @@ export default function DashboardPage() {
         <Card>
           <CardHeader
             title="Planning opportunities"
-            subtitle="Clients ranked by current-year tax — your highest-leverage conversations."
+            subtitle="Clients ranked by modeled opportunity — your highest-leverage conversations."
             action={<Link href="/clients" className="text-[13px] font-medium text-primary hover:underline">View all</Link>}
           />
           <div className="divide-y divide-line-2">

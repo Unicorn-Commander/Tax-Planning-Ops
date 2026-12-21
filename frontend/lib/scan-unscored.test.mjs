@@ -9,6 +9,7 @@ import {
   NOT_SCORED_PREFIX,
   ScanUnscoredMark,
   notScoredLabel,
+  rankScanRows,
 } from "./scan-unscored.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -70,6 +71,31 @@ test("TPO-SWALLOW-BOOKSCAN-1 render: a precomputed label prop also renders", () 
     createElement(ScanUnscoredMark, { label: `${NOT_SCORED_PREFIX} no bracket config` })
   );
   assert.ok(html.includes(`${NOT_SCORED_PREFIX} no bracket config`));
+});
+
+// Ordering (Kit F454 T2): the dashboard used to re-sort by total_tax_cents,
+// which lifted an unscored high-tax row above every scored row.
+
+test("TPO-SWALLOW-BOOKSCAN-1 order: an unscored high-tax row stays behind scored rows", () => {
+  const rows = [
+    { client_id: "unscored", total_tax_cents: 900000, opportunity_scored: false },
+    { client_id: "scored-a", total_tax_cents: 100000, opportunity_scored: true },
+    { client_id: "scored-b", total_tax_cents: 300000, opportunity_scored: true },
+  ];
+  assert.deepEqual(rankScanRows(rows).map((r) => r.client_id), [
+    "scored-a",
+    "scored-b",
+    "unscored",
+  ]);
+});
+
+test("TPO-SWALLOW-BOOKSCAN-1 order: all-scored rows keep the backend scan order", () => {
+  const rows = [
+    { client_id: "first", opportunity_scored: true },
+    { client_id: "second", opportunity_scored: true },
+    { client_id: "third" },
+  ];
+  assert.deepEqual(rankScanRows(rows).map((r) => r.client_id), ["first", "second", "third"]);
 });
 
 const PAGES = [
