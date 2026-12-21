@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { Search, Plus, X, ArrowUpRight } from "lucide-react";
 import api from "@/lib/api";
 import { centsToUSD, percent } from "@/lib/format";
-import { notScoredLabel } from "@/lib/scan-unscored";
+import { notScoredLabel, ScanUnscoredMark } from "@/lib/scan-unscored";
 import { useAction } from "@/lib/useAction";
 import { Card, Badge, Input, Field, Button, Skeleton, EmptyState, PageHeader } from "@/components/ui";
 
@@ -114,7 +114,7 @@ export default function ClientsPage() {
                     </span>
                     <span className="min-w-0">
                       <span className="block truncate text-[14px] font-medium text-ink">{c.display_name}</span>
-                      {notScored ? <span className="block text-[11px] font-normal text-negative">{notScored}</span> : null}
+                      {notScored ? <ScanUnscoredMark label={notScored} className="block text-[11px] font-normal text-negative" /> : null}
                     </span>
                   </div>
                   <div><Badge tone="neutral">{FILING_SHORT[c.filing_status_default] ?? c.filing_status_default}</Badge></div>

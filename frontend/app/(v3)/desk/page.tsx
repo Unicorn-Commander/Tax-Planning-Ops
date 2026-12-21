@@ -21,7 +21,7 @@ import { Fragment, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import api from "@/lib/api";
 import { deskHeadline } from "@/lib/load-errors";
-import { notScoredLabel } from "@/lib/scan-unscored";
+import { notScoredLabel, ScanUnscoredMark } from "@/lib/scan-unscored";
 import { pickBracketSet } from "@/lib/brackets";
 import { DevOnly } from "@/components/dev-only";
 import { centsToUSD } from "@/lib/format";
@@ -382,7 +382,7 @@ export default function DeskPage() {
                   <div>
                     <div className="text-[14px] font-semibold tracking-[-0.01em] text-[var(--g-ink)]">{c.display_name}</div>
                     <div className="mt-0.5 font-mono text-[11px] text-[var(--g-ink-3)]">{c.filing_status_default}{c.primary_state ? ` · ${c.primary_state}` : ""}{snap ? ` · ${(Number(snap.marginal_rate) * 100).toFixed(0)}% marginal` : ""}</div>
-                    {scanUnscored[c.id] ? <div className="mt-0.5 font-mono text-[10px] text-[var(--cost)]">{scanUnscored[c.id]}</div> : null}
+                    {scanUnscored[c.id] ? <ScanUnscoredMark label={scanUnscored[c.id]} className="mt-0.5 font-mono text-[10px] text-[var(--cost)]" /> : null}
                   </div>
                   <div>{segs.length > 0 && snap ? <PositionInstrument variant="micro" segments={segs} incomeCents={snap.taxable_income_cents} /> : <span className="font-mono text-[10px] text-[var(--g-ink-3)]">{ov ? "no baseline" : "…"}</span>}</div>
                   <div className="text-right">

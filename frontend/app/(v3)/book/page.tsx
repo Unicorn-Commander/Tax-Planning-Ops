@@ -23,7 +23,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import api from "@/lib/api";
 import { NewClientDialog } from "@/components/new-client-dialog";
 import { centsToUSD } from "@/lib/format";
-import { notScoredLabel } from "@/lib/scan-unscored";
+import { notScoredLabel, ScanUnscoredMark } from "@/lib/scan-unscored";
 import { pickBracketSet } from "@/lib/brackets";
 import { useAction } from "@/lib/useAction";
 import {
@@ -857,7 +857,7 @@ function RosterRow({ clientId, scanRow, client, overview, sets }: RosterRowProps
       {/* Top opportunity chip */}
       <td>
         {notScoredLabel(scanRow) ? (
-          <span className="font-mono text-[10px] text-[var(--cost)]">{notScoredLabel(scanRow)}</span>
+          <ScanUnscoredMark row={scanRow} className="font-mono text-[10px] text-[var(--cost)]" />
         ) : !overview ? (
           <span className="font-mono text-[10px] text-[var(--g-ink-3)]">loading…</span>
         ) : opp ? (
