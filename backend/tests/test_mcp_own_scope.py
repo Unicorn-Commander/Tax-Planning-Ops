@@ -140,6 +140,29 @@ def _post_mcp(client: TestClient, claims: dict[str, object]) -> Any:
     )
 
 
+# (0) the exported OA-1 predicate itself (seat CLFT-1217A-410 item 3).
+
+
+def test_is_oa1_service_account_token_exact_rule() -> None:
+    is_sa = authmod.is_oa1_service_account_token
+    assert is_sa(
+        {"client_id": "Nightly-Batch", "preferred_username": "service-account-nightly-batch"}
+    )
+    # Username-only match never qualifies.
+    assert not is_sa({"preferred_username": "service-account-nightly-batch"})
+    # No `clientId` fallback: the pre-v22 spelling is not the rule.
+    assert not is_sa({"clientId": "nightly-batch", "preferred_username": "x"})
+    # No azp fallback.
+    assert not is_sa({"azp": "nightly-batch", "preferred_username": "service-account-nightly-batch"})
+    # Non-string or empty client_id never qualifies.
+    assert not is_sa({"client_id": 7, "preferred_username": "service-account-7"})
+    assert not is_sa({"client_id": "", "preferred_username": "service-account-"})
+    # A non-matching username is a person.
+    assert not is_sa({"client_id": "nightly-batch", "preferred_username": "alice"})
+    # Username is compared as-is against the LOWER-CASED client id.
+    assert not is_sa({"client_id": "nightly-batch", "preferred_username": "Service-Account-Nightly-Batch"})
+
+
 # (a) metadata per mode.
 
 
@@ -230,11 +253,11 @@ def test_mcp_accepts_token_without_own_scope_when_not_enforcing(
     assert response.status_code == 200
 
 
-def test_mcp_log_mode_logs_once_with_azp_only(
+def test_mcp_log_mode_person_line_carries_class_only(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     client = _app(monkeypatch, TPO_MCP_OWN_SCOPE_MODE="log")
-    token = _sign(_claims())
+    token = _sign(_claims(azp="unicorn-login"))
     with caplog.at_level(logging.INFO, logger="tax_planning_ops.entitlement"):
         response = client.post(
             "/api/v1/mcp",
@@ -246,9 +269,12 @@ def test_mcp_log_mode_logs_once_with_azp_only(
     assert len(hits) == 1
     assert hits[0].levelno == logging.INFO
     message = hits[0].getMessage()
-    assert "azp=tax-planning-ops" in message
-    assert OWN_SCOPE in message
+    assert "class=person" in message
+    # Fails if a loosened log line leaks an id again (the old azp= form).
+    assert "unicorn-login" not in message
+    assert "fictional-advisor-001" not in message
     assert token not in message
+    assert OWN_SCOPE in message
 
 
 def test_mcp_enforce_refuses_token_without_own_scope(
@@ -306,17 +332,101 @@ def test_mcp_enforce_does_not_touch_personal_api_tokens(
     assert response.json()["result"]["protocolVersion"] == "2025-06-18"
 
 
+def _service_claims(**overrides: object) -> dict[str, object]:
+    # Seat CLFT-1217A-410 item 3 shape: client_id AND the matching
+    # service-account-<client_id> username.
+    claims = _claims(
+        client_id="accounting-ops-service",
+        preferred_username="service-account-accounting-ops-service",
+        workspace_id=str(uuid4()),
+        scope="openid profile",
+    )
+    claims.update(overrides)
+    claims.pop("uc_uid")
+    return claims
+
+
 def test_mcp_enforce_does_not_touch_service_tokens(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = _app(monkeypatch, TPO_MCP_OWN_SCOPE_MODE="enforce")
-    service_claims = _claims(
-        client_id="accounting-ops-service",
-        workspace_id=str(uuid4()),
-        scope="openid profile",
-    )
-    response = _post_mcp(client, service_claims)
+    response = _post_mcp(client, _service_claims())
     assert response.status_code == 200
+
+
+def test_enforce_service_account_uppercase_client_id_not_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _app(monkeypatch, TPO_MCP_OWN_SCOPE_MODE="enforce")
+    response = _post_mcp(
+        client,
+        _service_claims(
+            client_id="Accounting-Ops-Service",
+            preferred_username="service-account-accounting-ops-service",
+        ),
+    )
+    assert response.status_code == 200
+
+
+def test_enforce_client_id_with_nonmatching_username_is_person(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _app(monkeypatch, TPO_MCP_OWN_SCOPE_MODE="enforce")
+    response = _post_mcp(
+        client,
+        _service_claims(preferred_username="service-account-other-client"),
+    )
+    assert response.status_code == 401
+    assert 'error="insufficient_scope"' in response.headers["www-authenticate"]
+
+
+def test_enforce_username_only_service_account_is_person(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _app(monkeypatch, TPO_MCP_OWN_SCOPE_MODE="enforce")
+    claims = _service_claims()
+    claims.pop("client_id")
+    response = _post_mcp(client, claims)
+    assert response.status_code == 401
+    assert 'error="insufficient_scope"' in response.headers["www-authenticate"]
+
+
+def test_enforce_refusal_line_says_class_person(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = _app(monkeypatch, TPO_MCP_OWN_SCOPE_MODE="enforce")
+    token = _sign(_claims(azp="unicorn-login"))
+    with caplog.at_level(logging.INFO, logger="tax_planning_ops.entitlement"):
+        response = client.post(
+            "/api/v1/mcp",
+            headers={"Authorization": f"Bearer {token}"},
+            json=INIT,
+        )
+    assert response.status_code == 401
+    hits = [r for r in caplog.records if "mcp-own-scope" in r.getMessage()]
+    assert len(hits) == 1
+    message = hits[0].getMessage()
+    assert "class=person" in message and "refused" in message
+    assert "unicorn-login" not in message and token not in message
+
+
+def test_mcp_log_mode_service_token_writes_service_class_line(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = _app(monkeypatch, TPO_MCP_OWN_SCOPE_MODE="log")
+    token = _sign(_service_claims())
+    with caplog.at_level(logging.INFO, logger="tax_planning_ops.entitlement"):
+        response = client.post(
+            "/api/v1/mcp",
+            headers={"Authorization": f"Bearer {token}"},
+            json=INIT,
+        )
+    assert response.status_code == 200
+    hits = [r for r in caplog.records if "mcp-own-scope" in r.getMessage()]
+    assert len(hits) == 1
+    message = hits[0].getMessage()
+    assert "class=service" in message and "exempt" in message
+    assert "accounting-ops-service" not in message and token not in message
 
 
 # (e) a non-MCP route with a realm token lacking the scope is unaffected.

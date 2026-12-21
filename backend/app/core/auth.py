@@ -371,14 +371,20 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
     def _check_mcp_own_scope(self, request: Request, claims: dict[str, Any]) -> None:
         """TPO-OA1-OWN-SCOPE-1: the MCP door, realm (Keycloak) sign-in tokens
         only: the space-separated ``scope`` claim must contain the app's own
-        ``mcp-tax-planning-ops``. Mode log: a token without it is logged once
-        per request at INFO with the client id (azp) only — never the token —
-        and accepted exactly as today. Mode enforce: refused with the door's
-        401 challenge, error=insufficient_scope, scope=mcp-tax-planning-ops.
-        Service/M2M principals take no part (they carry no OAuth scope claim
-        for this check), PAT callers never reach here (separate branch), and
-        every non-MCP route is untouched. The verifier's audience check is
-        separate and unchanged."""
+        ``mcp-tax-planning-ops``. Only a service-account token per
+        ``is_oa1_service_account_token`` (seat CLFT-1217A-410 item 3) is
+        exempt, never narrowed by an app setting or client list; this half has
+        no token-exchange (``act``) skip, so an exchanged token is a person
+        here. Every realm token at the door without the own scope writes ONE
+        line per request at INFO carrying the token CLASS only (person |
+        service — never an azp, client id, user id, email or the token). Mode
+        log: the person line says the token would be refused under enforce,
+        and it is accepted exactly as today. Mode enforce: a person token
+        without it is refused with the door's 401 challenge,
+        error=insufficient_scope, scope=mcp-tax-planning-ops, and the refusal
+        line says class person. PAT callers never reach here (separate
+        branch), every non-MCP route is untouched, and the verifier's audience
+        check is separate and unchanged."""
         if not is_mcp_path(request.url.path):
             return
         settings = get_settings()
@@ -387,18 +393,28 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
         mode = mcp_own_scope_mode(settings)
         if mode == "off":
             return
-        if not caller_is_user_principal(claims, settings):
-            return
         scopes = set(str(claims.get("scope", "")).split())
         if MCP_OWN_SCOPE in scopes:
             return
+        if is_oa1_service_account_token(claims):
+            if mode == "log":
+                logger.info(
+                    "mcp-own-scope: class=service token without %s at the MCP "
+                    "door: exempt (TPO-OA1-OWN-SCOPE-1)",
+                    MCP_OWN_SCOPE,
+                )
+            return
         if mode == "enforce":
+            logger.info(
+                "mcp-own-scope: class=person token without %s at the MCP door: "
+                "refused (TPO-OA1-OWN-SCOPE-1)",
+                MCP_OWN_SCOPE,
+            )
             raise McpOwnScopeHTTPException()
         logger.info(
-            "mcp-own-scope: sign-in token without %s at the MCP door: azp=%s "
-            "(mode=log, accepted; TPO-OA1-OWN-SCOPE-1)",
+            "mcp-own-scope: class=person token without %s at the MCP door: "
+            "accepted, would be refused under enforce (TPO-OA1-OWN-SCOPE-1)",
             MCP_OWN_SCOPE,
-            claims.get("azp"),
         )
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
@@ -704,6 +720,23 @@ def service_azp_client_ids(settings: Settings) -> set[str]:
         settings.BRIGADE_CLIENT_ID,
     )
     return {item.strip() for item in configured if isinstance(item, str) and item.strip()}
+
+
+def is_oa1_service_account_token(claims: dict[str, Any]) -> bool:
+    """Seat CLFT-1217A-410 item 3 (one rule in all seven OA-1 halves): a
+    service-account token is EXACTLY a non-empty string ``client_id`` claim
+    whose ``preferred_username`` equals ``service-account-`` + that client id
+    lower-cased (Keycloak lower-cases usernames). Nothing else qualifies: a
+    username-only match never does, and there is no ``clientId`` or ``azp``
+    fallback. The exemption is never narrowed by an app setting or client
+    list."""
+    client_id = claims.get("client_id")
+    if not isinstance(client_id, str) or not client_id:
+        return False
+    preferred = claims.get("preferred_username")
+    return isinstance(preferred, str) and preferred == (
+        SERVICE_ACCOUNT_USERNAME_PREFIX + client_id.lower()
+    )
 
 
 def caller_is_user_principal(claims: dict[str, Any], settings: Settings) -> bool:
