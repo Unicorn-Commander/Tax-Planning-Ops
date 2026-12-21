@@ -10,7 +10,7 @@ form are refused too (they could only ever fail later with a 500).
 
 No database, no network: the tenant DB dependency is a fake whose ``get``
 answers None, so a request that passes body validation reaches the service
-and answers 404 — that is the "accepted" signal here.
+and answers 404 - that is the "accepted" signal here.
 """
 from __future__ import annotations
 
@@ -104,7 +104,7 @@ def test_allowlist_tracks_engine_fields() -> None:
     # Guard the allowlist against engine drift: every INTEGER engine field and
     # its *_delta_cents form must be admissible; non-integer fields (there is
     # only one today: filing_status, owned by the plan) must be refused in
-    # both forms. (Imported here so the bug tests above still run — and fail —
+    # both forms. (Imported here so the bug tests above still run, and fail,
     # on a pre-fix tree.)
     from typing import get_args
 
