@@ -15,7 +15,12 @@ class TaxBracketRowIn(BaseModel):
 
 
 class TaxBracketSetIn(BaseModel):
-    workspace_id: UUID | None = None
+    # TPO-MA-1: the write path scopes to the caller's workspace (taken from the
+    # auth context, services/tax_config.py::upsert_bracket_set); a body
+    # workspace_id was accepted and silently ignored. Extra body fields are
+    # refused with 422 so a typo cannot round-trip as a no-op.
+    model_config = ConfigDict(extra="forbid")
+
     tax_year: int
     jurisdiction: str = "federal"
     filing_status: str
