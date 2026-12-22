@@ -44,21 +44,25 @@ _unknown_scope_mode_logged = False
 
 
 def mcp_own_scope_mode(settings: Settings | None = None) -> str:
-    """TPO-OA1-OWN-SCOPE-1 mode, read at call time. Unknown = log, warned once."""
+    """TPO-OA1-OWN-SCOPE-1 mode, read at call time. Unknown = off, warned once.
+
+    Seat CLFT-1217A-457: unset, blank and unknown all resolve to off; log and
+    enforce apply only on the exact word (trimmed, any letter case).
+    """
     global _unknown_scope_mode_logged
     resolved = settings if settings is not None else get_settings()
     raw = str(resolved.TPO_MCP_OWN_SCOPE_MODE or "").strip().lower()
     if raw in MCP_OWN_SCOPE_MODES:
         return raw
-    if not _unknown_scope_mode_logged:
+    if raw and not _unknown_scope_mode_logged:
         _unknown_scope_mode_logged = True
         logger.warning(
-            "TPO_MCP_OWN_SCOPE_MODE=%r is not one of %s; using log "
+            "TPO_MCP_OWN_SCOPE_MODE=%.40r is not one of %s; using off "
             "(TPO-OA1-OWN-SCOPE-1)",
             raw,
             "|".join(MCP_OWN_SCOPE_MODES),
         )
-    return "log"
+    return "off"
 
 
 def mcp_scopes_supported(mode: str) -> list[str]:
