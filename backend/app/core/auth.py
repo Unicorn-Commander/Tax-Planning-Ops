@@ -12,12 +12,18 @@ from fastapi import HTTPException, Request, status
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse, Response
 
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.core.request_context import current_door, normalize_door
 from app.db.session import async_session_maker
 from app.integrations.control_plane import EntitlementUnansweredError, tax_ops_org
 from app.integrations.keycloak import KeycloakVerifier
-from app.oauth_discovery import bearer_token_present, is_mcp_path, mcp_www_authenticate
+from app.oauth_discovery import (
+    MCP_OWN_SCOPE,
+    bearer_token_present,
+    is_mcp_path,
+    mcp_own_scope_mode,
+    mcp_www_authenticate,
+)
 from app.schemas.auth import MEMBERSHIP_INACTIVE_DETAIL, AuthContext
 from app.security.pat import (
     find_active_pat_by_token,
@@ -97,6 +103,20 @@ class SelfServeMachineHTTPException(HTTPException):
     def __init__(self, detail: str, onboarding_url: str) -> None:
         super().__init__(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
         self.onboarding_url = onboarding_url
+
+
+class McpOwnScopeHTTPException(HTTPException):
+    """401 for a sign-in token without ``mcp-tax-planning-ops`` at the MCP door
+    in enforce mode (TPO-OA1-OWN-SCOPE-1). The middleware turns these two
+    attributes into ``error=\"insufficient_scope\"`` plus ``scope=`` on the
+    same WWW-Authenticate challenge the door already sends for a bad audience."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="insufficient scope"
+        )
+        self.challenge_error = "insufficient_scope"
+        self.challenge_scope = MCP_OWN_SCOPE
 
 
 def _scopes_from_claims(claims: dict[str, Any]) -> set[str]:
@@ -348,6 +368,55 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
             status_code=status.HTTP_403_FORBIDDEN, detail=NOT_ENTITLED_DETAIL
         )
 
+    def _check_mcp_own_scope(self, request: Request, claims: dict[str, Any]) -> None:
+        """TPO-OA1-OWN-SCOPE-1: the MCP door, realm (Keycloak) sign-in tokens
+        only: the space-separated ``scope`` claim must contain the app's own
+        ``mcp-tax-planning-ops``. Only a service-account token per
+        ``is_oa1_service_account_token`` (seat CLFT-1217A-410 item 3) is
+        exempt, never narrowed by an app setting or client list; this half has
+        no token-exchange (``act``) skip, so an exchanged token is a person
+        here. Every realm token at the door without the own scope writes ONE
+        line per request at INFO carrying the token CLASS only (person |
+        service — never an azp, client id, user id, email or the token). Mode
+        log: the person line says the token would be refused under enforce,
+        and it is accepted exactly as today. Mode enforce: a person token
+        without it is refused with the door's 401 challenge,
+        error=insufficient_scope, scope=mcp-tax-planning-ops, and the refusal
+        line says class person. PAT callers never reach here (separate
+        branch), every non-MCP route is untouched, and the verifier's audience
+        check is separate and unchanged."""
+        if not is_mcp_path(request.url.path):
+            return
+        settings = get_settings()
+        if settings.STANDALONE_MODE:
+            return
+        mode = mcp_own_scope_mode(settings)
+        if mode == "off":
+            return
+        scopes = set(str(claims.get("scope", "")).split())
+        if MCP_OWN_SCOPE in scopes:
+            return
+        if is_oa1_service_account_token(claims):
+            if mode == "log":
+                logger.info(
+                    "mcp-own-scope: class=service token without %s at the MCP "
+                    "door: exempt (TPO-OA1-OWN-SCOPE-1)",
+                    MCP_OWN_SCOPE,
+                )
+            return
+        if mode == "enforce":
+            logger.info(
+                "mcp-own-scope: class=person token without %s at the MCP door: "
+                "refused (TPO-OA1-OWN-SCOPE-1)",
+                MCP_OWN_SCOPE,
+            )
+            raise McpOwnScopeHTTPException()
+        logger.info(
+            "mcp-own-scope: class=person token without %s at the MCP door: "
+            "accepted, would be refused under enforce (TPO-OA1-OWN-SCOPE-1)",
+            MCP_OWN_SCOPE,
+        )
+
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         # Stamp which door this request came through (GUI / Console / MCP / API)
         # so audit events carry it as provenance and door-usage stats can count it.
@@ -438,6 +507,7 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
                 claims = await self.verifier.verify(token)
                 user_bearer = token
                 pat_scope = None
+                self._check_mcp_own_scope(request, claims)
             # TPO-MACH-1: the self-serve flow (a token with NO workspace
             # claim — `derived is not None`) provisions a tenant for the
             # caller: a uuid5(sub) workspace plus an owner membership, and
@@ -601,6 +671,8 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
                         "WWW-Authenticate": mcp_www_authenticate(
                             request,
                             token_present=bearer_token_present(request.headers),
+                            error=getattr(exc, "challenge_error", None),
+                            scope=getattr(exc, "challenge_scope", None),
                         )
                     }
                 else:
@@ -648,6 +720,23 @@ def service_azp_client_ids(settings: Settings) -> set[str]:
         settings.BRIGADE_CLIENT_ID,
     )
     return {item.strip() for item in configured if isinstance(item, str) and item.strip()}
+
+
+def is_oa1_service_account_token(claims: dict[str, Any]) -> bool:
+    """Seat CLFT-1217A-410 item 3 (one rule in all seven OA-1 halves): a
+    service-account token is EXACTLY a non-empty string ``client_id`` claim
+    whose ``preferred_username`` equals ``service-account-`` + that client id
+    lower-cased (Keycloak lower-cases usernames). Nothing else qualifies: a
+    username-only match never does, and there is no ``clientId`` or ``azp``
+    fallback. The exemption is never narrowed by an app setting or client
+    list."""
+    client_id = claims.get("client_id")
+    if not isinstance(client_id, str) or not client_id:
+        return False
+    preferred = claims.get("preferred_username")
+    return isinstance(preferred, str) and preferred == (
+        SERVICE_ACCOUNT_USERNAME_PREFIX + client_id.lower()
+    )
 
 
 def caller_is_user_principal(claims: dict[str, Any], settings: Settings) -> bool:
