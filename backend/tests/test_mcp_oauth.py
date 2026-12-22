@@ -170,7 +170,7 @@ def test_standalone_verifier_accepts_any_bearer_outside_prod() -> None:
 
 
 def test_prm_documents_are_public_and_ring_aware(monkeypatch: pytest.MonkeyPatch) -> None:
-    client = _app(monkeypatch)
+    client = _app(monkeypatch, TPO_MCP_OWN_SCOPE_MODE="log")
     paths = (
         "/.well-known/oauth-protected-resource",
         "/.well-known/oauth-protected-resource/api/v1/mcp",

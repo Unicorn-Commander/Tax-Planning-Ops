@@ -1,5 +1,5 @@
 """TPO-OA1-OWN-SCOPE-1: sign-in tokens must carry Tax-Planning-Ops' own MCP
-scope at the MCP door, behind TPO_MCP_OWN_SCOPE_MODE (off|log|enforce, log by
+scope at the MCP door, behind TPO_MCP_OWN_SCOPE_MODE (off|log|enforce, off by
 default). Fixtures are fictional; tokens are signed with an in-process test key.
 Same style as test_mcp_oauth.py.
 """
@@ -198,33 +198,61 @@ def test_metadata_scopes_per_mode(
     assert body["scopes_supported"] == expected
 
 
-def test_metadata_default_mode_is_log(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("TPO_MCP_OWN_SCOPE_MODE", raising=False)
+TODAY_SCOPES = ["openid", "profile", "email", "offline_access", "mcp"]
+
+
+@pytest.mark.parametrize("raw", [None, "", "   ", "nonsense"])
+def test_default_mode_is_off(monkeypatch: pytest.MonkeyPatch, raw: str | None) -> None:
+    # Unset, blank, spaces-only and an unknown word all resolve to off.
+    if raw is None:
+        monkeypatch.delenv("TPO_MCP_OWN_SCOPE_MODE", raising=False)
+    else:
+        monkeypatch.setenv("TPO_MCP_OWN_SCOPE_MODE", raw)
+    get_settings.cache_clear()
     client = _app(monkeypatch)
     body = client.get("/.well-known/oauth-protected-resource").json()
-    assert body["scopes_supported"] == [
-        "openid",
-        "profile",
-        "email",
-        "offline_access",
-        OWN_SCOPE,
-        "mcp",
-    ]
+    assert body["scopes_supported"] == TODAY_SCOPES
 
 
-def test_unknown_mode_reads_as_log_and_warns_once(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("raw", ["nonsense", "LoGx", "enforce2"])
+def test_unknown_mode_reads_as_off_and_warns_once(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    raw: str,
 ) -> None:
     from app import oauth_discovery
 
     monkeypatch.setattr(oauth_discovery, "_unknown_scope_mode_logged", False)
-    monkeypatch.setenv("TPO_MCP_OWN_SCOPE_MODE", "nonsense")
+    monkeypatch.setenv("TPO_MCP_OWN_SCOPE_MODE", raw)
     get_settings.cache_clear()
     with caplog.at_level(logging.WARNING, logger="tax_planning_ops.oauth_discovery"):
-        assert oauth_discovery.mcp_own_scope_mode() == "log"
-        assert oauth_discovery.mcp_own_scope_mode() == "log"
+        assert oauth_discovery.mcp_own_scope_mode() == "off"
+        assert oauth_discovery.mcp_own_scope_mode() == "off"
     warnings = [r for r in caplog.records if "TPO_MCP_OWN_SCOPE_MODE" in r.getMessage()]
     assert len(warnings) == 1
+    assert "using off" in warnings[0].getMessage()
+
+
+def test_log_and_enforce_only_on_exact_word(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app import oauth_discovery
+
+    monkeypatch.setenv("TPO_MCP_OWN_SCOPE_MODE", "LOG")
+    get_settings.cache_clear()
+    assert oauth_discovery.mcp_own_scope_mode() == "log"
+    monkeypatch.setenv("TPO_MCP_OWN_SCOPE_MODE", "  Enforce  ")
+    get_settings.cache_clear()
+    assert oauth_discovery.mcp_own_scope_mode() == "enforce"
+
+
+def test_off_mode_door_writes_no_line(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = _app(monkeypatch, TPO_MCP_OWN_SCOPE_MODE="off")
+    with caplog.at_level(logging.INFO, logger="tax_planning_ops.entitlement"):
+        assert _post_mcp(client, _claims()).status_code == 200
+    assert [r for r in caplog.records if "mcp-own-scope" in r.getMessage()] == []
 
 
 # (b) a realm sign-in token WITH the own scope: accepted at the MCP door in

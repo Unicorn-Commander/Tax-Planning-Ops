@@ -65,9 +65,12 @@ class Settings(BaseSettings):
     MCP_ALLOWED_ORIGINS: Annotated[list[str], NoDecode] = []
     # TPO-OA1-OWN-SCOPE-1: how the MCP door and the protected-resource metadata
     # treat Tax-Planning-Ops' own realm scope `mcp-tax-planning-ops` on sign-in
-    # tokens: off | log | enforce. Default log (accept + one INFO line per
-    # request); unknown values read as log (warned once). Read at call time.
-    TPO_MCP_OWN_SCOPE_MODE: str = "log"
+    # tokens: off | log | enforce. Default off (unchanged door and metadata);
+    # unset, blank and unknown values all read as off (unknown warned once).
+    # Before setting log or enforce, every registered AI client needs this app's
+    # scope on the sign-in server; a client without it is refused with
+    # invalid_scope at its next sign-in. Read at call time.
+    TPO_MCP_OWN_SCOPE_MODE: str = "off"
     JWKS_CACHE_TTL_SECONDS: int = 300
     JWT_ALLOWED_ALGORITHMS: list[str] = ["RS256"]
 
