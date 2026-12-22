@@ -6,12 +6,16 @@ config and run the deterministic opportunity engine (which scores every
 candidate strategy by re-running the engine). The opportunity score is the sum
 of the modeled savings — a genuine "who should I call first" signal.
 
-Falls back to total tax as the score only when a snapshot can't be re-evaluated
-(e.g. a missing bracket set), so the scan never silently drops a client.
+TPO-SWALLOW-BOOKSCAN-1: when a snapshot can't be re-evaluated (engine or
+snapshot error, missing bracket config) the client still appears, but with
+``opportunity_scored=False``, a score of 0 (never the client's total tax) and
+an ``opportunity_error`` reason that is logged at WARNING with the client id;
+unscored rows sort after every scored row so unscorable files never rank first.
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 from uuid import UUID
 
@@ -23,6 +27,8 @@ from app.engines.opportunity import find_opportunities
 from app.models.client import Client
 from app.models.tax_year import ClientTaxYear, TaxSituationSnapshot
 from app.services.tax_config import resolve_bracket_set, to_engine_config
+
+logger = logging.getLogger(__name__)
 
 
 async def scan_book(db: AsyncSession, workspace_id: UUID, limit: int = 25) -> list[dict[str, Any]]:
@@ -44,8 +50,10 @@ async def scan_book(db: AsyncSession, workspace_id: UUID, limit: int = 25) -> li
         seen.add(client.id)
 
         opportunities: list[dict[str, Any]] = []
-        opportunity_score = snapshot.total_tax_cents  # fallback
+        opportunity_score = 0
         scored = False
+        score_error: str | None = None
+        score_detail: str | None = None
         key = (tax_year.tax_year, tax_year.filing_status)
         if key not in config_cache:
             bracket_set = await resolve_bracket_set(
@@ -71,8 +79,25 @@ async def scan_book(db: AsyncSession, workspace_id: UUID, limit: int = 25) -> li
                     for o in found[:5]
                 ]
                 scored = True
-            except (TypeError, ValueError, KeyError):
+            except (TypeError, ValueError, KeyError) as exc:
                 scored = False
+                opportunity_score = 0
+                # Staff sees a plain reason (Kit F454 T3); the exception class
+                # belongs in the log line below, not in UI text.
+                score_error = "snapshot could not be scored"
+                score_detail = type(exc).__name__
+        else:
+            score_error = (
+                f"no bracket config for TY {tax_year.tax_year} {tax_year.filing_status}"
+            )
+        if score_error is not None:
+            logger.warning(
+                "scan-book: client %s (tax year %s) not scored: %s%s",
+                client.id,
+                tax_year.id,
+                score_error,
+                f" ({score_detail})" if score_detail else "",
+            )
 
         rows.append(
             {
@@ -84,9 +109,10 @@ async def scan_book(db: AsyncSession, workspace_id: UUID, limit: int = 25) -> li
                 "effective_rate": str(snapshot.effective_rate),
                 "opportunity_score_cents": opportunity_score,
                 "opportunity_scored": scored,
+                "opportunity_error": score_error,
                 "top_opportunities": opportunities,
             }
         )
 
-    rows.sort(key=lambda r: r["opportunity_score_cents"], reverse=True)
+    rows.sort(key=lambda r: (not r["opportunity_scored"], -r["opportunity_score_cents"]))
     return rows[:limit]

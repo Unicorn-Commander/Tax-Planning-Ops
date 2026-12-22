@@ -4,9 +4,15 @@ the resolved statutory-deadline catalog entries."""
 from __future__ import annotations
 
 from datetime import date, datetime
+from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
+
+# The contract's five states (ImplementationTask.status doc, the Plan surface
+# board). TPO-MA-2: status was a free string end-to-end; anything typed was
+# stored.
+TaskStatus = Literal["open", "in_progress", "done", "blocked", "dismissed"]
 
 
 class TaskCreateIn(BaseModel):
@@ -35,10 +41,25 @@ class TaskUpdateIn(BaseModel):
     amount_cents: int | None = None
     due_date: datetime | None = None
     statutory_key: str | None = None
-    status: str | None = None
+    status: TaskStatus | None = None
     sort_order: int | None = None
     evidence_blob_key: str | None = None
     note: str | None = None
+
+    @field_validator("status")
+    @classmethod
+    def _status_must_not_be_null(cls, value: TaskStatus | None) -> TaskStatus:
+        # The column is non-null (models/implementation.py:51): an explicit
+        # null passed validation, was assigned in update_task
+        # (services/tasks.py:133) and surfaced as an IntegrityError 500 on a
+        # real row (review 5720 P2 / 5719 P3-1). Omitting the field leaves
+        # the status alone (default is not validated); supplying null is a
+        # 422 at the door.
+        if value is None:
+            raise ValueError(
+                "status cannot be null; omit the field to leave it unchanged"
+            )
+        return value
 
 
 class TaskOut(BaseModel):
