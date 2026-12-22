@@ -23,6 +23,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import api from "@/lib/api";
 import { NewClientDialog } from "@/components/new-client-dialog";
 import { centsToUSD } from "@/lib/format";
+import { notScoredLabel, ScanUnscoredMark } from "@/lib/scan-unscored";
 import { pickBracketSet } from "@/lib/brackets";
 import { useAction } from "@/lib/useAction";
 import {
@@ -48,6 +49,8 @@ interface ScanRow {
   tax_year: number;
   total_tax_cents: number;
   effective_rate: string;
+  opportunity_scored?: boolean | null;
+  opportunity_error?: string | null;
 }
 
 // GET /clients
@@ -853,7 +856,9 @@ function RosterRow({ clientId, scanRow, client, overview, sets }: RosterRowProps
 
       {/* Top opportunity chip */}
       <td>
-        {!overview ? (
+        {notScoredLabel(scanRow) ? (
+          <ScanUnscoredMark row={scanRow} className="font-mono text-[10px] text-[var(--cost)]" />
+        ) : !overview ? (
           <span className="font-mono text-[10px] text-[var(--g-ink-3)]">loading…</span>
         ) : opp ? (
           <OppChip sealed={opp.signed}>{opp.text}</OppChip>
