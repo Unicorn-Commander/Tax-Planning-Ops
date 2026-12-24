@@ -6,8 +6,8 @@ DELETE /workspaces/{id}/members/{uc_uid} all refuse a path workspace the
 middleware did not select for this request (403 "workspace selector is not
 authorized for this token"). The rename route was the one path-addressed
 workspace route that skipped _require_selected_workspace, so a caller selected
-into workspace A could rename workspace B — a path the middleware never
-selected for this request — whenever the rename service happened to accept it
+into workspace A could rename workspace B, a path the middleware never
+selected for this request, whenever the rename service happened to accept it
 (the caller owns B). These tests drive the real app with a stubbed rename
 service and assert the route refuses the mismatch before the service is ever
 called. All subjects and hosts are fictional.
@@ -128,15 +128,16 @@ def _no_removal(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _pat_env(monkeypatch: pytest.MonkeyPatch, scope: tuple[UUID, ...]) -> None:
-    from app.security.pat import PATRow
     from datetime import UTC, datetime
+
+    from app.security.pat import PATRow
 
     token = "tpo_pat_" + "a" * 43
     pat = PATRow(
         id=UUID(int=0x77),
         owner_uc_uid=OWNER,
         name="fictional-laptop",
-        secret_prefix="tpo_pat_f1c0",
+        secret_prefix="tpo_pat_f1c0",  # noqa: S106
         scopes=("taxplan:advisor",),
         workspace_scope=scope,
         expires_at=None,

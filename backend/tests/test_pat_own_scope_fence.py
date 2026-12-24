@@ -127,7 +127,7 @@ def _pat_env(monkeypatch: pytest.MonkeyPatch, scope: tuple[UUID, ...]) -> None:
         id=UUID(int=0x77),
         owner_uc_uid=OWNER,
         name="fictional-laptop",
-        secret_prefix="tpo_pat_f1c0",
+        secret_prefix="tpo_pat_f1c0",  # noqa: S106
         scopes=("taxplan:advisor",),
         workspace_scope=scope,
         expires_at=None,
