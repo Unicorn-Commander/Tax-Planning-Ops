@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, status
 from fastapi.responses import JSONResponse, Response
 
 from app.core.config import get_settings
@@ -58,6 +58,50 @@ _INVALID_REQUEST = -32600
 _METHOD_NOT_FOUND = -32601
 _INVALID_PARAMS = -32602
 _INTERNAL_ERROR = -32603
+
+# TPO-FOUR-SMALL-1: the door's fixed limits. The REST side of this app carries
+# no JSON body cap (its only one is the 25 MB upload gate, which this door does
+# not use) and no batch cap, so the door keeps the standing defaults: 1 MB per
+# body and 20 calls per batch.
+_MCP_MAX_BODY_BYTES = 1_000_000
+_MCP_MAX_BATCH_CALLS = 20
+
+
+def _body_too_large() -> JSONResponse:
+    # The transport cap: the body is refused before it is parsed, the same
+    # 413 shape the REST upload gate uses for an over-cap body.
+    return JSONResponse(
+        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+        content={"detail": f"request body exceeds {_MCP_MAX_BODY_BYTES} bytes"},
+    )
+
+
+def _declared_content_length(request: Request) -> int | None:
+    """The honest Content-Length, when the header says one (TPO-FOUR-SMALL-1):
+    a missing or unparseable value means the body must be streamed against
+    the cap instead."""
+    declared = request.headers.get("content-length")
+    if declared is None:
+        return None
+    try:
+        return int(declared)
+    except ValueError:
+        return None
+
+
+async def _read_body(request: Request) -> tuple[bytes, bool]:
+    """The raw body read against the door's cap (TPO-FOUR-SMALL-1), the
+    backstop for a lying or missing Content-Length: the first byte past
+    ``_MCP_MAX_BODY_BYTES`` refuses the request and reading stops, the rest
+    of the body is never buffered. Returns (body, too_large)."""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > _MCP_MAX_BODY_BYTES:
+            return b"", True
+        chunks.append(chunk)
+    return b"".join(chunks), False
 
 
 def _server_info() -> dict[str, Any]:
@@ -200,7 +244,15 @@ async def mcp_method_not_allowed() -> Response:
 
 @router.post("/mcp")
 async def mcp_endpoint(request: Request) -> Response:
-    raw = await request.body()
+    # TPO-FOUR-SMALL-1: an honest Content-Length over the cap is refused
+    # before a single body byte is read; a lying header still hits the
+    # streaming cap below.
+    declared = _declared_content_length(request)
+    if declared is not None and declared > _MCP_MAX_BODY_BYTES:
+        return _body_too_large()
+    raw, too_large = await _read_body(request)
+    if too_large:
+        return _body_too_large()
     try:
         payload = json.loads(raw) if raw else None
     except json.JSONDecodeError:
@@ -211,6 +263,18 @@ async def mcp_endpoint(request: Request) -> Response:
 
     # Batch (JSON array) support: dispatch each, drop notification (None) results.
     if isinstance(payload, list):
+        if len(payload) > _MCP_MAX_BATCH_CALLS:
+            # The whole batch is refused as an invalid request (the JSON-RPC
+            # answer this door already uses for malformed single messages);
+            # nothing in it is dispatched.
+            return JSONResponse(
+                status_code=200,
+                content=_rpc_error(
+                    None,
+                    _INVALID_REQUEST,
+                    f"batch exceeds {_MCP_MAX_BATCH_CALLS} calls",
+                ),
+            )
         responses = []
         for message in payload:
             resp = await _dispatch(request, message)

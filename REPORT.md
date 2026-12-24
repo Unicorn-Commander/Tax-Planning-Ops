@@ -1,38 +1,40 @@
-# TPO-MONEY-SILENT-DEFAULT-2 - round 3 report (review 5206 items F-1..F-4)
+# TPO-FOUR-SMALL-1 round 3 report (send-back of PR #60)
 
-Branch agent/corporal-qwen/8013b2ca, on top of the wip 6253e76, in Kit's
-order, one commit per step, tests first:
+## What changed
+- 47820f4 "Rename route: apply the selection fence to PATs only":
+  patch_workspace (backend/app/api/workspaces.py) demands the selected
+  workspace only when auth_via_pat(request) is true; for a signed-in
+  person the owner check in rename_workspace is the only rule, so the
+  UI's Rename beside every workspace (switcher, settings page) works for
+  a person with two workspaces. The two human 403 tests in
+  tests/test_workspace_patch_requires_selection.py flipped to 200 and
+  were renamed; module docstring updated.
 
-- 113a366 tests: new tests/test_auxiliary_ltcg_quarterly_gates.py; the
-  14 gate tests were confirmed red on the pre-fix code for the right
-  reasons (422-vs-409, KeyError, silent accept) before any fix.
-- 3f90eb1 F-1 + P1-B: find_auxiliary_problems now calls _check_ltcg_row
-  on every row and refuses a missing ltcg_brackets key or an empty list
-  (empty = the form1040 silent 0% LTCG tax); write gate, read gate and
-  audit script share it. _auxiliary_from_json: no .get default.
-- be879ab F-2: qbi must be an object and qbi.limit_rate a finite rate
-  in [0,1] when present; junk raises TaxBracketConfigError (422 PUT,
-  409 read) not InvalidOperation/ValidationError 500s. Malformed ltcg
-  rows can no longer reach RateBracket(**row).
-- 6e75db1 F-3: checker requires safe_harbor.{current_year_rate,
-  prior_year_rate, high_agi_prior_year_rate (multiplier, 110% ok),
-  high_agi_threshold_cents} and exactly four ISO quarterly_due_dates;
-  services/quarterly.py validates before indexing, partial row = 409
-  not KeyError 500.
-- 00b503a F-4: api/scenarios.py re-raises TaxBracketConfigError before
-  its ValueError catch on /scenario and /emr-sweep: 409, not 422.
-- 2e151c7 ruff import-block fix in the new test file.
+## The two required tests
+- test_session_renames_owned_workspace_not_selected: session renames an
+  owned workspace that is not the selected one, 200; red on head
+  259f562b (403), green after the fix.
+- test_pat_selected_into_a_cannot_rename_b: a PAT doing the same, 403
+  before the rename service runs; green on both heads.
+- companion test_session_selected_into_b_renames_owned_a: 200.
 
-Verification (py3.12 venv, all after the final commit):
-- pytest 768 passed, 129 skipped (integration needs Postgres, none in
-  this jail); ruff check app tests scripts PASS; mypy app PASS (154
-  files); check_alembic_heads: 1 head.
-- No .forgejo/workflows exist, nothing to register; no frontend files
-  changed this round, so no npm/tsc run. No em dash added.
+## How verified (uv venv 3.12, Postgres 18 scratch, Unix socket only)
+- red check: the flipped tests ran against the unfixed route, 2 failed
+  with 403; after the fix all 5 file tests pass.
+- ruff check app tests scripts: All checks passed!
+- mypy app: no issues in 154 files.
+- CI sequence on a fresh scratch DB, unit step without DB env:
+  pytest 859 passed 129 skipped (the skips need the DB env step);
+  app.db.bootstrap ok; check_alembic_heads.py 1 head;
+  test_oauth_state_db.py 5 passed no SKIPPED;
+  test_person_erasure_integration.py 17 passed no SKIPPED;
+  pytest -m integration 133 passed 1 skipped (TPO_TEST_MIGRATION_DATABASE_URL,
+  also unset in CI); test_entitlement_door_integration.py 13 passed no
+  SKIPPED; mcp/test_server.py from the repo root 10 passed.
+- frontend CI job: no frontend files changed; left to CI.
 
-Left / notes:
-- F-5/F-6 listed as not required; left as is.
-- Legacy rows are still never rewritten (audit script only); a stored
-  row missing safe_harbor now refuses quarterly compute with 409 until
-  a complete PUT lands - intended fail-loud, worth naming in the PR.
-- Nothing for Aaron to decide beyond merging; dispatcher pushes.
+## Left
+- Nothing in the fence; main was already merged into the branch.
+
+## Aaron must decide
+- Re-review PR #60 at head 47820f4; no new ask from this lane.

@@ -4,11 +4,11 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import require_scopes
+from app.core.auth import auth_via_pat, require_scopes
 from app.db.session import get_invitation_accept_db, get_tenant_db
 from app.schemas.auth import MEMBERSHIP_INACTIVE_DETAIL, AuthContext, WorkspaceMembership
 from app.schemas.members import InvitationCreateIn, MemberAddIn
@@ -65,21 +65,36 @@ def _out(workspace_id: UUID, name: str, role: str, active: UUID) -> WorkspaceMem
 
 @router.get("", response_model=list[WorkspaceMembership])
 async def get_workspaces(
+    request: Request,
     ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
     db: AsyncSession = Depends(get_tenant_db),
 ) -> list[WorkspaceMembership]:
     """The caller's named workspaces (RLS-scoped to their uc_uid)."""
     memberships = await list_my_memberships(db, uc_uid=ctx.uc_uid)
-    return [_out(m.workspace_id, m.workspace_name, m.role, ctx.workspace_id) for m in memberships]
+    out = [_out(m.workspace_id, m.workspace_name, m.role, ctx.workspace_id) for m in memberships]
+    if auth_via_pat(request):
+        # TPO-FOUR-SMALL-1: a personal token stays inside its own scope and
+        # workspaces; the owner's other memberships are not this token's.
+        out = [w for w in out if w.workspace_id in ctx.authorized_workspace_ids]
+    return out
 
 
 @router.post("", response_model=WorkspaceMembership, status_code=status.HTTP_201_CREATED)
 async def post_workspace(
+    request: Request,
     payload: WorkspaceCreateIn,
     ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
 ) -> WorkspaceMembership:
     """Create a new named workspace owned by the caller; they can switch to it
     immediately (membership authorizes the selection)."""
+    if auth_via_pat(request):
+        # TPO-FOUR-SMALL-1: a token stays inside its own scope and workspaces;
+        # provisioning a new one is outside any declared scope.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="workspace creation requires an interactive session; "
+            "a token cannot create workspaces",
+        )
     try:
         created = await create_workspace(
             uc_uid=ctx.uc_uid, name=payload.name, org_id=ctx.org_id, claims=ctx.claims
@@ -91,11 +106,21 @@ async def post_workspace(
 
 @router.patch("/{workspace_id}", response_model=WorkspaceMembership)
 async def patch_workspace(
+    request: Request,
     workspace_id: UUID,
     payload: WorkspaceRenameIn,
     ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
 ) -> WorkspaceMembership:
-    """Rename a workspace the caller owns."""
+    """Rename a workspace the caller owns.
+
+    TPO-FOUR-SMALL-1 (round 3): a PAT may address only the workspace the
+    middleware selected for it, like its neighbours. For a signed-in person
+    the owner check in rename_workspace is the only rule: the UI offers
+    Rename beside every workspace while the client sends the active one in
+    X-Workspace-Id, so a person with two workspaces may rename the one they
+    are not selected into."""
+    if auth_via_pat(request):
+        _require_selected_workspace(workspace_id, ctx)
     try:
         renamed = await rename_workspace(
             uc_uid=ctx.uc_uid, workspace_id=workspace_id, name=payload.name

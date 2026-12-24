@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import require_scopes
+from app.core.auth import auth_via_pat, require_scopes
 from app.db.session import get_tenant_db
 from app.models.workspace import Workspace
 from app.schemas.auth import AuthContext, MeResponse, WorkspaceMembership
@@ -22,6 +22,7 @@ router = APIRouter(tags=["auth"])
 
 @router.get("/me", response_model=MeResponse)
 async def me(
+    request: Request,
     ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
     db: AsyncSession = Depends(get_tenant_db),
 ) -> MeResponse:
@@ -38,6 +39,12 @@ async def me(
         name=active_name or f"Workspace {str(ctx.workspace_id)[:8]}",
     )
     memberships = await list_my_memberships(db, uc_uid=ctx.uc_uid)
+    if auth_via_pat(request):
+        # TPO-FOUR-SMALL-1: a personal token stays inside its own scope and
+        # workspaces; the owner's other memberships are not this token's.
+        memberships = [
+            m for m in memberships if m.workspace_id in ctx.authorized_workspace_ids
+        ]
     workspaces = [
         WorkspaceMembership(
             workspaceId=m.workspace_id,
