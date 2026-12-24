@@ -708,6 +708,14 @@ def get_user_bearer(request: Request) -> str | None:
     return str(value) if value else None
 
 
+def auth_via_pat(request: Request) -> bool:
+    """True when the middleware authenticated this request with a personal
+    access token. TPO-FOUR-SMALL-1: the routes a token may call (GET /me,
+    GET/POST /workspaces) stay inside the token's own scope and workspaces;
+    the flag is what tells them the caller is a token, not a session."""
+    return bool(getattr(request.state, "auth_via_pat", False))
+
+
 def service_azp_client_ids(settings: Settings) -> set[str]:
     """azp values this deployment knows are service (M2M) clients, not the
     end-user login client: the Accounting-Ops audience and the Brigade
