@@ -240,6 +240,38 @@ async def test_concurrent_unknown_kid_callers_share_one_read(
     assert len(server.gets) == 2, "one read serves every waiting caller"
 
 
+async def test_cancelled_first_caller_does_not_kill_the_shared_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Three unknown-kid callers wait on the one shared forced read and the
+    first caller is cancelled mid-read: the read must not die with its first
+    caller. The other two waiters get the new key that the one read fetched
+    (a rotation), and exactly one forced read ran. Red before the fix: the
+    in-flight read was a plain await, so the first caller's cancellation
+    cancelled the shared read (no one got the new key), and waiters arriving
+    inside the window answered 401 without ever waiting on the read."""
+    server = _JWKSServer(serve=[[JWK_1], [JWK_1, JWK_2]], delay=0.05)
+    server.install(monkeypatch)
+    _install_clock(monkeypatch)
+    verifier = KeycloakVerifier(_settings())
+
+    await verifier.verify(_token(KID_K1))  # initial load
+    assert len(server.gets) == 1
+
+    token = _token(KID_K2, sign_with=KID_K2)
+    first = asyncio.create_task(verifier.verify(token))
+    second = asyncio.create_task(verifier.verify(token))
+    third = asyncio.create_task(verifier.verify(token))
+    while verifier._unknown_kid_refetch is None or verifier._unknown_kid_refetch.done():
+        await asyncio.sleep(0.001)
+    first.cancel()
+    results = await asyncio.gather(first, second, third, return_exceptions=True)
+    assert isinstance(results[0], asyncio.CancelledError)
+    assert results[1]["sub"] == SUBJECT
+    assert results[2]["sub"] == SUBJECT
+    assert len(server.gets) == 2, "one read serves all waiting callers"
+
+
 async def test_failed_fresh_read_keeps_the_good_set(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

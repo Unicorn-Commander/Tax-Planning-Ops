@@ -159,21 +159,48 @@ class KeycloakVerifier:
         most once in ten seconds; one read serves every caller waiting on it;
         a failed read keeps the last good set (a refresh only ever assigns on
         success, and the failure is swallowed so the caller answers 401
-        unknown-key against the good set instead of a 500)."""
+        unknown-key against the good set instead of a 500). Every waiter
+        awaits the shared read with asyncio.shield, so the read cannot die
+        with its first caller: a cancelled caller exits and the read goes on.
+        When the read itself was cancelled the marker resets, so the next
+        caller may try again at once; when it failed, the marker holds the
+        failure time, so the next caller may try again ten seconds later. A
+        token whose key arrived after a read is refused for at most ten
+        seconds plus the duration of one JWKS read.
+        """
+        task = self._unknown_kid_refetch
+        if task is not None and not task.done():
+            await self._await_shared_read(task)
+            return
         now = _now()
         if now - self._unknown_kid_refetch_at < _JWKS_UNKNOWN_KID_WINDOW_SECONDS:
             return
-        task = self._unknown_kid_refetch
-        if task is None or task.done():
-            self._unknown_kid_refetch_at = now
-            self._unknown_kid_refetch = asyncio.create_task(self._refresh_unknown_kid())
-            task = self._unknown_kid_refetch
-        await task
+        self._unknown_kid_refetch_at = now
+        self._unknown_kid_refetch = asyncio.create_task(self._refresh_unknown_kid())
+        await self._await_shared_read(self._unknown_kid_refetch)
+
+    @staticmethod
+    async def _await_shared_read(task: asyncio.Task[None]) -> None:
+        """Await the shared read behind a shield: a cancelled waiter exits
+        without touching the read, and a cancelled read does not cancel its
+        waiters (they answer 401 against the last good set and the marker
+        already lets the next caller retry at once)."""
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not task.cancelled():
+                raise
 
     async def _refresh_unknown_kid(self) -> None:
         try:
             await self._refresh_jwks(force=True)
+        except asyncio.CancelledError:
+            # The read was cancelled: the next caller may try again at once.
+            self._unknown_kid_refetch_at = 0.0
+            raise
         except Exception as exc:  # noqa: BLE001 - a failed read must keep the good set
+            # The read failed: the next caller may try again in ten seconds.
+            self._unknown_kid_refetch_at = _now()
             logger.warning("jwks unknown-kid refetch failed: %s", type(exc).__name__)
 
     async def _refresh_jwks(self, force: bool = False) -> None:
