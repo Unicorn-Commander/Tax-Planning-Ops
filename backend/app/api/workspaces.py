@@ -106,12 +106,21 @@ async def post_workspace(
 
 @router.patch("/{workspace_id}", response_model=WorkspaceMembership)
 async def patch_workspace(
+    request: Request,
     workspace_id: UUID,
     payload: WorkspaceRenameIn,
     ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
 ) -> WorkspaceMembership:
-    """Rename a workspace the caller owns."""
-    _require_selected_workspace(workspace_id, ctx)
+    """Rename a workspace the caller owns.
+
+    TPO-FOUR-SMALL-1 (round 3): a PAT may address only the workspace the
+    middleware selected for it, like its neighbours. For a signed-in person
+    the owner check in rename_workspace is the only rule: the UI offers
+    Rename beside every workspace while the client sends the active one in
+    X-Workspace-Id, so a person with two workspaces may rename the one they
+    are not selected into."""
+    if auth_via_pat(request):
+        _require_selected_workspace(workspace_id, ctx)
     try:
         renamed = await rename_workspace(
             uc_uid=ctx.uc_uid, workspace_id=workspace_id, name=payload.name

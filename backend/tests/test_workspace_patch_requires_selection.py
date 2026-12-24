@@ -1,20 +1,27 @@
 """TPO-FOUR-SMALL-1 (item 1): PATCH /api/v1/workspaces/{workspace_id} takes the
-_same selected-workspace fence its neighbours take.
+selected-workspace fence its neighbours take, for PAT callers.
 
 GET/POST /workspaces/{id}/members, POST /workspaces/{id}/invitations and
 DELETE /workspaces/{id}/members/{uc_uid} all refuse a path workspace the
 middleware did not select for this request (403 "workspace selector is not
-authorized for this token"). The rename route was the one path-addressed
-workspace route that skipped _require_selected_workspace, so a caller selected
-into workspace A could rename workspace B, a path the middleware never
-selected for this request, whenever the rename service happened to accept it
-(the caller owns B). These tests drive the real app with a stubbed rename
-service and assert the route refuses the mismatch before the service is ever
-called. All subjects and hosts are fictional.
+authorized for this token"). A PAT keeps that fence on the rename route: a
+token selected into workspace A cannot rename B by path, even though its
+owner owns B (the fence is what stops it, the owner check alone would not).
 
-Red on main: patch_workspace did not call _require_selected_workspace, so the
-mismatched rename went straight through to the (stubbed) service and answered
-200.
+A signed-in person is different (round 3): the UI offers Rename beside every
+workspace, in the switcher and on the settings page, while the client always
+sends the ACTIVE workspace in X-Workspace-Id. A person with two workspaces
+renaming the other one must not get 403, so for a session the owner check in
+rename_workspace stays the only rule and the selected-workspace fence does
+not apply.
+
+These tests drive the real app with a stubbed rename service and assert the
+route refuses a PAT mismatch before the service is ever called, and lets a
+session rename an owned workspace even when it is not the selected one.
+All subjects and hosts are fictional.
+
+Red on the pre-fix head: the session tests expected 200 and got 403, because
+patch_workspace ran _require_selected_workspace for every caller.
 """
 
 from __future__ import annotations
@@ -258,12 +265,14 @@ def test_human_selected_into_a_can_rename_a(
     assert calls == [(OWNER, WS_A, "New name")]
 
 
-def test_human_selected_into_a_cannot_rename_b(
+def test_session_renames_owned_workspace_not_selected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A human session selected into A (its primary claim) cannot rename B by
-    path, even though the token's claims cover both A and B and the owner owns
-    both: the path must be the selected workspace."""
+    """Round 3: the UI offers Rename beside every workspace, so a person
+    selected into A (its primary claim) renames B, which they own, by path.
+    For a session the owner check in rename_workspace is the only rule; the
+    selected-workspace fence applies to PATs only. Red on the pre-fix head
+    (the route answered 403 for the session)."""
     _env(monkeypatch)
     import app.integrations.keycloak as keycloak_mod
 
@@ -276,18 +285,20 @@ def test_human_selected_into_a_cannot_rename_b(
     response = client.patch(
         f"/api/v1/workspaces/{WS_B}",
         headers={"Authorization": f"Bearer {token}"},
-        json={"name": "Renamed by path"},
+        json={"name": "Other studio"},
     )
-    assert response.status_code == 403
-    assert calls == []
+    assert response.status_code == 200
+    assert response.json()["workspaceId"] == str(WS_B)
+    assert calls == [(OWNER, WS_B, "Other studio")]
 
 
-def test_human_selected_into_b_by_header_cannot_rename_a(
+def test_session_selected_into_b_renames_owned_a(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The fence tracks the SELECTED workspace, not the primary claim: the
-    session selects B by header (allowed by its claims), so the mismatched
-    path is now A."""
+    """Same rule from the other side: the session selects B by header
+    (allowed by its claims) and renames A, its primary claim, which it owns.
+    For a session there is no selected-workspace fence, so the path (A) need
+    not be the selected workspace (B)."""
     _env(monkeypatch)
     import app.integrations.keycloak as keycloak_mod
 
@@ -303,7 +314,8 @@ def test_human_selected_into_b_by_header_cannot_rename_a(
             "Authorization": f"Bearer {token}",
             "X-Workspace-Id": str(WS_B),
         },
-        json={"name": "Renamed by path"},
+        json={"name": "Primary studio"},
     )
-    assert response.status_code == 403
-    assert calls == []
+    assert response.status_code == 200
+    assert response.json()["workspaceId"] == str(WS_A)
+    assert calls == [(OWNER, WS_A, "Primary studio")]
