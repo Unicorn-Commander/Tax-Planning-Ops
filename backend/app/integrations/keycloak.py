@@ -13,6 +13,18 @@ from app.core.config import Settings
 
 logger = logging.getLogger("tax_planning_ops.auth")
 
+# TPO-FOUR-SMALL-1: an unknown key id may force a fresh JWKS read at most once
+# in this window. The signer can rotate at any moment, so a forced read is
+# still triggered (the cache may simply not have the new key yet); the window
+# only bounds how often one request pattern can make the app re-read.
+_JWKS_UNKNOWN_KID_WINDOW_SECONDS = 10.0
+
+
+def _now() -> float:
+    """Monotonic clock for the unknown-kid window (a module function so tests
+    can advance it without sleeping)."""
+    return time.monotonic()
+
 
 def accepted_token_audiences(settings: Settings) -> set[str]:
     """Audiences this process accepts on ``aud`` or ``azp``.
@@ -57,6 +69,9 @@ class KeycloakVerifier:
         self._jwks: dict[str, Any] | None = None
         self._expires_at = 0.0
         self._lock = asyncio.Lock()
+        # TPO-FOUR-SMALL-1: unknown-kid refetch bookkeeping (see _refetch_unknown_kid).
+        self._unknown_kid_refetch_at = 0.0
+        self._unknown_kid_refetch: asyncio.Task[None] | None = None
 
     async def verify(self, token: str) -> dict[str, Any]:
         if self.settings.STANDALONE_MODE:
@@ -124,17 +139,42 @@ class KeycloakVerifier:
             )
         return claims
 
-    async def _resolve_key(self, kid: str | None) -> dict[str, Any] | None:
-        if self._jwks is None or time.time() >= self._expires_at:
-            await self._refresh_jwks()
-        for key in (self._jwks or {}).get("keys", []):
-            if key.get("kid") == kid:
-                return dict(key)
-        await self._refresh_jwks(force=True)
+    def _find_key(self, kid: str | None) -> dict[str, Any] | None:
         for key in (self._jwks or {}).get("keys", []):
             if key.get("kid") == kid:
                 return dict(key)
         return None
+
+    async def _resolve_key(self, kid: str | None) -> dict[str, Any] | None:
+        if self._jwks is None or time.time() >= self._expires_at:
+            await self._refresh_jwks()
+        key = self._find_key(kid)
+        if key is not None:
+            return key
+        await self._refetch_unknown_kid()
+        return self._find_key(kid)
+
+    async def _refetch_unknown_kid(self) -> None:
+        """TPO-FOUR-SMALL-1: an unknown key id may force a fresh JWKS read at
+        most once in ten seconds; one read serves every caller waiting on it;
+        a failed read keeps the last good set (a refresh only ever assigns on
+        success, and the failure is swallowed so the caller answers 401
+        unknown-key against the good set instead of a 500)."""
+        now = _now()
+        if now - self._unknown_kid_refetch_at < _JWKS_UNKNOWN_KID_WINDOW_SECONDS:
+            return
+        task = self._unknown_kid_refetch
+        if task is None or task.done():
+            self._unknown_kid_refetch_at = now
+            self._unknown_kid_refetch = asyncio.create_task(self._refresh_unknown_kid())
+            task = self._unknown_kid_refetch
+        await task
+
+    async def _refresh_unknown_kid(self) -> None:
+        try:
+            await self._refresh_jwks(force=True)
+        except Exception as exc:  # noqa: BLE001 - a failed read must keep the good set
+            logger.warning("jwks unknown-kid refetch failed: %s", type(exc).__name__)
 
     async def _refresh_jwks(self, force: bool = False) -> None:
         async with self._lock:
