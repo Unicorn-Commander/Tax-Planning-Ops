@@ -96,6 +96,7 @@ async def patch_workspace(
     ctx: AuthContext = Depends(require_scopes(("taxplan:advisor",))),
 ) -> WorkspaceMembership:
     """Rename a workspace the caller owns."""
+    _require_selected_workspace(workspace_id, ctx)
     try:
         renamed = await rename_workspace(
             uc_uid=ctx.uc_uid, workspace_id=workspace_id, name=payload.name
