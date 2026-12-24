@@ -131,6 +131,34 @@ def test_door_refuses_body_over_one_mb(monkeypatch: pytest.MonkeyPatch) -> None:
     assert seen == []
 
 
+def test_door_refuses_honest_oversized_body_from_content_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An honest body whose declared Content-Length is over the cap is
+    refused 413 in the same shape before a single body byte is read (the
+    streaming cap stays as the backstop for a lying header)."""
+    seen: list[dict[str, Any]] = []
+    client = _app(monkeypatch, seen)
+
+    import app.api.mcp as mcp_door
+
+    original_read = mcp_door._read_body
+    read_calls = 0
+
+    async def counting_read(request: object) -> object:
+        nonlocal read_calls
+        read_calls += 1
+        return await original_read(request)
+
+    monkeypatch.setattr(mcp_door, "_read_body", counting_read)
+
+    response = _post(client, _raw_initialize(MAX_BODY + 1))
+    assert response.status_code == 413
+    assert response.json() == {"detail": f"request body exceeds {MAX_BODY} bytes"}
+    assert read_calls == 0, "the declared size is checked before the body is read"
+    assert seen == []
+
+
 def test_door_accepts_body_at_exactly_one_mb(monkeypatch: pytest.MonkeyPatch) -> None:
     """Boundary: exactly the cap is a normal request (the cap is exclusive)."""
     seen: list[dict[str, Any]] = []

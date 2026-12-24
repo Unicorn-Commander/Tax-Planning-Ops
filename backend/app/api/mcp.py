@@ -67,10 +67,33 @@ _MCP_MAX_BODY_BYTES = 1_000_000
 _MCP_MAX_BATCH_CALLS = 20
 
 
+def _body_too_large() -> JSONResponse:
+    # The transport cap: the body is refused before it is parsed, the same
+    # 413 shape the REST upload gate uses for an over-cap body.
+    return JSONResponse(
+        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+        content={"detail": f"request body exceeds {_MCP_MAX_BODY_BYTES} bytes"},
+    )
+
+
+def _declared_content_length(request: Request) -> int | None:
+    """The honest Content-Length, when the header says one (TPO-FOUR-SMALL-1):
+    a missing or unparseable value means the body must be streamed against
+    the cap instead."""
+    declared = request.headers.get("content-length")
+    if declared is None:
+        return None
+    try:
+        return int(declared)
+    except ValueError:
+        return None
+
+
 async def _read_body(request: Request) -> tuple[bytes, bool]:
-    """The raw body read against the door's cap (TPO-FOUR-SMALL-1): the first
-    byte past ``_MCP_MAX_BODY_BYTES`` refuses the request and reading stops,
-    the rest of the body is never buffered. Returns (body, too_large)."""
+    """The raw body read against the door's cap (TPO-FOUR-SMALL-1), the
+    backstop for a lying or missing Content-Length: the first byte past
+    ``_MCP_MAX_BODY_BYTES`` refuses the request and reading stops, the rest
+    of the body is never buffered. Returns (body, too_large)."""
     chunks: list[bytes] = []
     total = 0
     async for chunk in request.stream():
@@ -221,14 +244,15 @@ async def mcp_method_not_allowed() -> Response:
 
 @router.post("/mcp")
 async def mcp_endpoint(request: Request) -> Response:
+    # TPO-FOUR-SMALL-1: an honest Content-Length over the cap is refused
+    # before a single body byte is read; a lying header still hits the
+    # streaming cap below.
+    declared = _declared_content_length(request)
+    if declared is not None and declared > _MCP_MAX_BODY_BYTES:
+        return _body_too_large()
     raw, too_large = await _read_body(request)
     if too_large:
-        # The transport cap: the body is refused before it is parsed, the same
-        # 413 shape the REST upload gate uses for an over-cap body.
-        return JSONResponse(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            content={"detail": f"request body exceeds {_MCP_MAX_BODY_BYTES} bytes"},
-        )
+        return _body_too_large()
     try:
         payload = json.loads(raw) if raw else None
     except json.JSONDecodeError:
