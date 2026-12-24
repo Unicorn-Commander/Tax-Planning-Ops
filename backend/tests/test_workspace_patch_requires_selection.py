@@ -233,6 +233,31 @@ def test_pat_selected_into_a_can_rename_a(
     assert calls == [(OWNER, WS_A, "New name")]
 
 
+def test_human_selected_into_a_can_rename_a(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Positive: the person selected into A (its primary claim) renames A,
+    the selected workspace, and the rename still happens (the fence keeps
+    the matching path, like the PAT positive above)."""
+    _env(monkeypatch)
+    import app.integrations.keycloak as keycloak_mod
+
+    monkeypatch.setattr(keycloak_mod.httpx, "AsyncClient", _JWKSClient)
+    _no_removal(monkeypatch)
+    calls = _rename_recorder(monkeypatch)
+    client = TestClient(create_app())
+
+    token = _human_token(WS_A, (WS_A, WS_B))
+    response = client.patch(
+        f"/api/v1/workspaces/{WS_A}",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"name": "New name"},
+    )
+    assert response.status_code == 200
+    assert response.json()["workspaceId"] == str(WS_A)
+    assert calls == [(OWNER, WS_A, "New name")]
+
+
 def test_human_selected_into_a_cannot_rename_b(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
